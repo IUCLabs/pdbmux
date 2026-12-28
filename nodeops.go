@@ -29,6 +29,9 @@ const (
 	caMissingCertsMsg = "The following certs do not exist"
 
 	opDetailLimit = 512
+
+	verifyFirstDelay = 100 * time.Millisecond
+	verifyMaxDelay   = time.Second
 	// A failed command's reply carries a full Java stack trace.
 	commandReplyLimit = 256 << 10
 )
@@ -48,7 +51,7 @@ type opStep struct {
 	UpstreamStatus int    `json:"upstream_status"`
 	Detail         string `json:"detail"`
 
-	notApplied bool
+	unconfirmed bool
 }
 
 type opResponse struct {
@@ -277,8 +280,8 @@ func deny(resp *opResponse, err error) int {
 func (s *Server) cleanNode(ctx context.Context, b Backend, resp *opResponse) int {
 	deact := s.deactivateNode(ctx, b, resp.Certname)
 	resp.Steps = append(resp.Steps, deact)
-	if deact.notApplied {
-		return finish(resp, http.StatusBadGateway, opResultUpstreamError, deact.UpstreamStatus, "deactivation not applied; certificate not cleaned")
+	if deact.unconfirmed {
+		return finish(resp, http.StatusBadGateway, opResultUpstreamError, deact.UpstreamStatus, "deactivation not confirmed; certificate not cleaned")
 	}
 	if deact.Status != opResultOK {
 		return finish(resp, http.StatusBadGateway, opResultUpstreamError, deact.UpstreamStatus, "deactivate failed; certificate not cleaned")
@@ -404,8 +407,11 @@ func (s *Server) resolveOwner(ctx context.Context, backends []Backend, certname 
 // failed command also carries a Java stack_trace, which never reaches detail.
 // A command dropped as stale is still answered processed
 // (scf/storage.clj deactivate-node!), so the node is looked up again and must
-// show a deactivation no older than the one sent.
+// show a deactivation no older than the one sent. Reads may come from a lagging
+// replica, so the lookup is retried until cfg.Timeout, counted from the
+// command, runs out.
 func (s *Server) deactivateNode(ctx context.Context, b Backend, certname string) opStep {
+	deadline := time.Now().Add(s.cfg.Timeout)
 	wait := s.commandWait()
 	query := "command=deactivate%20node&version=" + fmt.Sprint(deactivateNodeVersion) +
 		"&certname=" + url.QueryEscape(certname) +
@@ -431,22 +437,47 @@ func (s *Server) deactivateNode(ctx context.Context, b Backend, certname string)
 	case ack.TimedOut:
 		st.Detail = joinWords("deactivation queued", commandUUID(ack.UUID), "but not processed within "+wait.String()+"; it may still apply")
 	case ack.Error != "":
-		s.log.Printf("warning: %s on %q failed: %s", opDeactivate, b.Name, truncateUTF8(ack.Error, 4096))
+		s.log.Printf("warning: %s on %q failed: %q", opDeactivate, b.Name, truncateUTF8(ack.Error, 4096))
 		st.Detail = "command failed on backend"
 	case !ack.Processed || status < 200 || status > 299:
 		st.Detail = "command not confirmed as processed"
 	default:
-		switch applied, err := s.deactivationApplied(ctx, b, certname, sent); {
+		switch applied, err := s.awaitDeactivation(ctx, b, certname, sent, deadline); {
+		case applied:
+			st.Status, st.Detail = opResultOK, joinWords("command processed", commandUUID(ack.UUID))
 		case err != nil:
 			s.log.Printf("warning: verifying %s on %q failed: %v", opDeactivate, b.Name, err)
 			st.Detail = "deactivation could not be verified"
-		case !applied:
-			st.Detail, st.notApplied = joinWords("command processed", commandUUID(ack.UUID), "but deactivation not applied"), true
 		default:
-			st.Status, st.Detail = opResultOK, joinWords("command processed", commandUUID(ack.UUID))
+			st.Detail, st.unconfirmed = joinWords("command processed", commandUUID(ack.UUID), "but deactivation not confirmed"), true
 		}
 	}
 	return st
+}
+
+// awaitDeactivation polls until the deactivation shows or deadline passes; the
+// error is the last lookup's, if it failed.
+func (s *Server) awaitDeactivation(ctx context.Context, b Backend, certname string, sent, deadline time.Time) (bool, error) {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	delay := verifyFirstDelay
+	for {
+		applied, err := s.deactivationApplied(ctx, b, certname, sent)
+		if applied {
+			return true, nil
+		}
+		if time.Until(deadline) < delay {
+			return false, err
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false, err
+		case <-t.C:
+		}
+		delay = min(delay*2, verifyMaxDelay)
+	}
 }
 
 // deactivationApplied reports whether b holds certname deactivated at or after

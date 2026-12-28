@@ -703,10 +703,16 @@ command's `producer_timestamp` (pdbmux's clock, to the millisecond), so a node
 that checks in again stays active. pdbmux therefore looks the node up again on
 the same backend after a processed reply and counts the deactivation done only
 if the node's `deactivated` is set and no older than the `producer_timestamp`
-sent; otherwise it is `upstream_error` ("command processed … but deactivation
-not applied", or "deactivation could not be verified" when that lookup fails),
-and `clean` answers "deactivation not applied; certificate not cleaned". In
-every such case `clean` leaves the certificate alone.
+sent. PuppetDB may answer that lookup from a read replica that lags the primary,
+so pdbmux repeats it with a short backoff (100ms, doubling, capped at 1s) until
+the deactivation shows or `timeout`, counted from sending the command, runs
+out. If it never shows the step is `upstream_error` ("command processed … but
+deactivation not confirmed", or "deactivation could not be verified" when the
+last lookup failed), and `clean` answers "deactivation not confirmed;
+certificate not cleaned". A stale drop and a replica that has not caught up
+look the same from pdbmux, so either reads as not confirmed; so does a pdbmux
+clock running behind the node's own. In every such case `clean` leaves the
+certificate alone.
 
 **Backend.** `?backend=<name>` picks one. Otherwise pdbmux asks every backend
 the token is granted for the certname in any node state (deactivated nodes
@@ -729,7 +735,11 @@ unless the token is granted that owner, whether or not `?backend=` is given.
 When the owner is uncertain — a holder has no `report_timestamp`, or two
 holders tie for the newest — the token must be granted every holder. So a
 token granted only `old` cannot revoke, through a stale copy on `old`, the
-certificate of a node that lives on `new`. With the owner granted they run on
+certificate of a node that lives on `new`. Ownership is read from PuppetDB
+records only: a node whose real owner holds no record for it yet — one that has
+not checked in there since moving — looks owned by whichever backend still holds
+a stale copy, and a token granted that backend passes the check. With the owner
+granted they run on
 `?backend=` if given (for `clean`, 404 unless that backend holds the node),
 else on the owner. A certname no backend holds — a certificate can exist
 without PuppetDB data — is cleaned by `ca-clean` on `?backend=`, and is 400

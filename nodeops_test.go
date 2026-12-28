@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -107,13 +108,14 @@ type fakePDB struct {
 	deactivated map[string]string // certname -> deactivated timestamp
 	calls       []upstreamCall
 
-	// dropDeactivate answers the command processed but leaves the node as it
-	// is, as openvoxdb does with a stale deactivation.
-	dropDeactivate bool
 	// lookupStatusAfterCmd, when set, answers node lookups made after a
 	// command with that status.
 	lookupStatusAfterCmd int
 	cmdSeen              bool
+	// lagLookups is how many lookups after a command still see the
+	// deactivation state from before it, as a lagging read replica would.
+	lagLookups  int
+	preCmdDeact map[string]string
 
 	cmdStatus   int
 	cmdBody     string
@@ -162,9 +164,14 @@ func (f *fakePDB) serve(w http.ResponseWriter, r *http.Request) {
 		if f.cmdSeen {
 			failStatus = f.lookupStatusAfterCmd
 		}
-		if ts, ok := f.nodes[cn]; ok && (anyState || f.deactivated[cn] == "") {
+		deactivated := f.deactivated
+		if f.cmdSeen && f.lagLookups > 0 {
+			f.lagLookups--
+			deactivated = f.preCmdDeact
+		}
+		if ts, ok := f.nodes[cn]; ok && (anyState || deactivated[cn] == "") {
 			var deact any
-			if d := f.deactivated[cn]; d != "" {
+			if d := deactivated[cn]; d != "" {
 				deact = d
 			}
 			var report any
@@ -190,8 +197,9 @@ func (f *fakePDB) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &payload)
 		f.mu.Lock()
 		f.cmdSeen = true
-		if f.cmdStatus == http.StatusOK && !f.dropDeactivate {
-			f.deactivated[r.URL.Query().Get("certname")] = payload.ProducerTimestamp
+		f.preCmdDeact = maps.Clone(f.deactivated)
+		if f.cmdStatus == http.StatusOK {
+			f.applyDeactivate(r.URL.Query().Get("certname"), payload.ProducerTimestamp)
 		}
 		f.mu.Unlock()
 		w.WriteHeader(f.cmdStatus)
@@ -206,6 +214,26 @@ func (f *fakePDB) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// pdbWireTime is how openvoxdb renders timestamps in query results.
+const pdbWireTime = "2006-01-02T15:04:05.000Z"
+
+// applyDeactivate follows openvoxdb: an existing deactivation no older than the
+// command's stands, and a node with a report newer than the command is left
+// active, the command dropped as stale.
+func (f *fakePDB) applyDeactivate(certname, producerTimestamp string) {
+	sent := parseTimestamp(producerTimestamp)
+	if sent.IsZero() {
+		return
+	}
+	if d := parseTimestamp(f.deactivated[certname]); !d.IsZero() && !d.Before(sent) {
+		return
+	}
+	if r := parseTimestamp(f.nodes[certname]); r.After(sent) {
+		return
+	}
+	f.deactivated[certname] = sent.UTC().Format(pdbWireTime)
 }
 
 // parseNodeLookup mirrors openvoxdb: /nodes answers only active nodes unless
@@ -244,6 +272,21 @@ func (f *fakePDB) mutations() []upstreamCall {
 		}
 	}
 	return out
+}
+
+func (f *fakePDB) lookupsAfterCommand() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, seen := 0, false
+	for _, c := range f.calls {
+		switch {
+		case c.path == pdbCommandPath:
+			seen = true
+		case seen && c.method == http.MethodGet:
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakePDB) lookups() int {
@@ -1058,36 +1101,55 @@ func TestOwnerOf(t *testing.T) {
 }
 
 // openvoxdb answers a deactivation it drops as stale processed all the same,
-// so the node is looked up again before the deactivation counts.
+// and reads may come from a lagging replica, so the node is looked up until the
+// deactivation shows or the timeout runs out.
 func TestNodeOpDeactivationMustApply(t *testing.T) {
+	const short = 300 * time.Millisecond
 	cases := []struct {
 		name         string
-		drop         bool
+		report       string
 		priorDeact   string
+		lag          int
 		lookupStatus int
+		timeout      time.Duration
 		ok           bool
+		lookups      int
 		stepDetail   string
 		cleanDetail  string
 	}{
-		{"applied", false, "", 0, true, "command processed " + testCmdUUID, "deactivated and certificate cleaned"},
-		{"dropped, node active", true, "", 0, false, "command processed " + testCmdUUID + " but deactivation not applied",
-			"deactivation not applied; certificate not cleaned"},
-		{"dropped, older deactivation stands", true, "2026-05-31T12:00:00.000Z", 0, false,
-			"command processed " + testCmdUUID + " but deactivation not applied", "deactivation not applied; certificate not cleaned"},
-		{"dropped, newer deactivation stands", true, "2026-06-01T13:00:00.000Z", 0, true, "command processed " + testCmdUUID,
-			"deactivated and certificate cleaned"},
-		{"verification lookup fails", false, "", http.StatusInternalServerError, false, "deactivation could not be verified",
-			"deactivate failed; certificate not cleaned"},
+		{"applied", "2026-01-01T00:00:00.000Z", "", 0, 0, 0, true, 1, "command processed " + testCmdUUID, "deactivated and certificate cleaned"},
+		{"replica shows it on the 2nd lookup", "2026-01-01T00:00:00.000Z", "", 1, 0, 0, true, 2,
+			"command processed " + testCmdUUID, "deactivated and certificate cleaned"},
+		{"replica shows it on the 3rd lookup", "2026-01-01T00:00:00.000Z", "", 2, 0, 0, true, 3,
+			"command processed " + testCmdUUID, "deactivated and certificate cleaned"},
+		{"replica never catches up", "2026-01-01T00:00:00.000Z", "", 1 << 20, 0, short, false, 0,
+			"command processed " + testCmdUUID + " but deactivation not confirmed", "deactivation not confirmed; certificate not cleaned"},
+		{"pdbmux clock behind the node's last report", "2026-06-01T12:00:00.500Z", "", 0, 0, short, false, 0,
+			"command processed " + testCmdUUID + " but deactivation not confirmed", "deactivation not confirmed; certificate not cleaned"},
+		{"stale, older deactivation stands", "2026-06-01T12:30:00.000Z", "2026-05-31T12:00:00.000Z", 0, 0, short, false, 0,
+			"command processed " + testCmdUUID + " but deactivation not confirmed", "deactivation not confirmed; certificate not cleaned"},
+		{"newer deactivation stands", "2026-01-01T00:00:00.000Z", "2026-06-01T13:00:00.000Z", 0, 0, 0, true, 1,
+			"command processed " + testCmdUUID, "deactivated and certificate cleaned"},
+		{"verification lookup fails", "2026-01-01T00:00:00.000Z", "", 0, http.StatusInternalServerError, short, false, 0,
+			"deactivation could not be verified", "deactivate failed; certificate not cleaned"},
 	}
 	for _, tc := range cases {
 		for _, op := range []string{opDeactivate, opClean} {
 			t.Run(op+"/"+tc.name, func(t *testing.T) {
-				e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
-				e.new.dropDeactivate, e.new.lookupStatusAfterCmd = tc.drop, tc.lookupStatus
+				e := newOpsEnv(t, map[string]string{"web1.example": tc.report}, nil, func(c *Config) {
+					if tc.timeout != 0 {
+						c.Timeout = tc.timeout
+					}
+				})
+				e.new.lagLookups, e.new.lookupStatusAfterCmd = tc.lag, tc.lookupStatus
 				if tc.priorDeact != "" {
 					e.new.deactivated["web1.example"] = tc.priorDeact
 				}
+				start := time.Now()
 				code, resp := e.post(t, nodeOp("web1.example", op))
+				if elapsed := time.Since(start); elapsed > e.srv.cfg.Timeout+time.Second {
+					t.Fatalf("took %s with timeout %s", elapsed, e.srv.cfg.Timeout)
+				}
 				wantCode, wantStatus := http.StatusOK, opResultOK
 				if !tc.ok {
 					wantCode, wantStatus = http.StatusBadGateway, opResultUpstreamError
@@ -1101,6 +1163,13 @@ func TestNodeOpDeactivationMustApply(t *testing.T) {
 				}
 				if step != tc.stepDetail || (op == opClean && detail != tc.cleanDetail) {
 					t.Fatalf("detail %q / %q, want %q / %q", step, detail, tc.stepDetail, tc.cleanDetail)
+				}
+				n := e.new.lookupsAfterCommand()
+				if tc.lookups != 0 && n != tc.lookups {
+					t.Fatalf("verification lookups %d, want %d", n, tc.lookups)
+				}
+				if !tc.ok && n < 2 {
+					t.Fatalf("gave up after %d lookups", n)
 				}
 				var cleans int
 				for _, m := range e.new.mutations() {
@@ -1127,6 +1196,9 @@ func TestNodeOpDeactivateTimestampMilliseconds(t *testing.T) {
 	_ = json.Unmarshal(e.new.mutations()[0].body, &body)
 	if body["producer_timestamp"] != "2026-06-01T12:00:00.123Z" {
 		t.Fatalf("producer_timestamp %q", body["producer_timestamp"])
+	}
+	if d := e.new.deactivated["web1.example"]; d != "2026-06-01T12:00:00.123Z" {
+		t.Fatalf("deactivated %q", d)
 	}
 }
 
