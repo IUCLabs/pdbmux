@@ -9,9 +9,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -27,6 +29,11 @@ const (
 	caMissingCertsMsg = "The following certs do not exist"
 
 	opDetailLimit = 512
+
+	verifyFirstDelay = 100 * time.Millisecond
+	verifyMaxDelay   = time.Second
+	// verifyMinBudget is the least time worth leaving a lookup.
+	verifyMinBudget = 50 * time.Millisecond
 	// A failed command's reply carries a full Java stack trace.
 	commandReplyLimit = 256 << 10
 )
@@ -45,6 +52,8 @@ type opStep struct {
 	Status         string `json:"status"`
 	UpstreamStatus int    `json:"upstream_status"`
 	Detail         string `json:"detail"`
+
+	unconfirmed bool
 }
 
 type opResponse struct {
@@ -132,8 +141,8 @@ func (s *Server) runNodeOp(r *http.Request, p *principal, resp *opResponse) int 
 
 	var b Backend
 	var code int
-	if op == opCAClean {
-		b, code = s.caCleanTarget(ctx, p, resp, candidates, explicit != "")
+	if op == opCAClean || op == opClean {
+		b, code = s.scopedTarget(ctx, p, resp, candidates, explicit != "")
 	} else {
 		b, code = s.nodeTarget(ctx, resp, candidates, explicit != "")
 	}
@@ -177,29 +186,88 @@ func (s *Server) nodeTarget(ctx context.Context, resp *opResponse, candidates []
 	return owner, 0
 }
 
-// caCleanTarget asks every configured backend, granted or not, for the node:
-// backends may share a CA, so the certificate of a node owned outside the
-// token's scope must not be revoked through a backend inside it. A certificate
-// can exist without PuppetDB data, so a node no backend holds is cleaned on
-// the explicit backend.
-func (s *Server) caCleanTarget(ctx context.Context, p *principal, resp *opResponse, candidates []Backend, explicit bool) (Backend, int) {
-	owner, code := s.resolveOwner(ctx, s.cfg.Backends, resp.Certname)
-	switch {
-	case code == http.StatusBadGateway:
+// scopedTarget picks the backend for ca-clean and clean. Backends may share a CA,
+// so it asks every configured backend, granted or not, for the node: the
+// certificate of a node owned outside the token's scope must not be revoked
+// through a backend inside it. A certificate can exist without PuppetDB data,
+// so ca-clean of a node no backend holds runs on the explicit backend; clean
+// never deactivates a node its backend does not hold.
+func (s *Server) scopedTarget(ctx context.Context, p *principal, resp *opResponse, candidates []Backend, explicit bool) (Backend, int) {
+	results, err := s.nodeHolders(ctx, s.cfg.Backends, resp.Certname)
+	if err != nil {
 		return Backend{}, finish(resp, http.StatusBadGateway, opResultUpstreamError, 0, "node lookup failed on a backend")
-	case code == http.StatusNotFound && explicit:
-		return candidates[0], 0
-	case code == http.StatusNotFound:
-		return Backend{}, finish(resp, http.StatusBadRequest, opResultBadRequest, 0, "node not found; pass ?backend=")
 	}
-	if _, err := s.authorize(p, resp.Operation, owner.Name, resp.Certname); err != nil {
-		return Backend{}, deny(resp, errOwnerDenied)
+	if len(results) == 0 {
+		switch {
+		case resp.Operation == opCAClean && explicit:
+			return candidates[0], 0
+		case resp.Operation == opCAClean:
+			return Backend{}, finish(resp, http.StatusBadRequest, opResultBadRequest, 0, "node not found; pass ?backend=")
+		case explicit:
+			return Backend{}, finish(resp, http.StatusNotFound, opResultNotFound, 0, "node not found on backend")
+		}
+		return Backend{}, finish(resp, http.StatusNotFound, opResultNotFound, 0, "node not found")
 	}
-	if explicit {
-		return candidates[0], 0
+	owner, required := ownerOf(results, resp.Certname)
+	for _, name := range required {
+		if _, err := s.authorize(p, resp.Operation, name, resp.Certname); err != nil {
+			return Backend{}, deny(resp, errOwnerDenied)
+		}
 	}
-	resp.Backend = owner.Name
-	return owner, 0
+	if !explicit {
+		b, _ := s.backendByName(owner)
+		resp.Backend = owner
+		return b, 0
+	}
+	if resp.Operation == opClean && !holds(results, candidates[0].Name) {
+		return Backend{}, finish(resp, http.StatusNotFound, opResultNotFound, 0, "node not found on backend")
+	}
+	return candidates[0], 0
+}
+
+// ownerOf names the holder with the newest report, the earlier backend winning
+// a tie, and the holders a token must be granted to act on the node: the owner
+// alone, or every holder when a missing report timestamp or a tie leaves the
+// owner uncertain.
+func ownerOf(holders []backendResult, certname string) (string, []string) {
+	var owner string
+	var newest time.Time
+	missing, tied := false, false
+	all := make([]string, 0, len(holders))
+	for _, h := range holders {
+		all = append(all, h.name)
+		var ts time.Time
+		for _, rec := range h.records {
+			if strings.EqualFold(rec.Certname, certname) {
+				ts = parseTimestamp(rec.ReportTimestamp)
+				break
+			}
+		}
+		switch {
+		case ts.IsZero():
+			missing = true
+		case owner != "" && ts.Equal(newest):
+			tied = true
+		case owner == "" || ts.After(newest):
+			owner, newest, tied = h.name, ts, false
+		}
+	}
+	if owner == "" {
+		owner = all[0]
+	}
+	if missing || tied {
+		return owner, all
+	}
+	return owner, []string{owner}
+}
+
+func holds(holders []backendResult, name string) bool {
+	for _, h := range holders {
+		if h.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // deny answers every refusal with the same body; which check failed goes to
@@ -214,6 +282,9 @@ func deny(resp *opResponse, err error) int {
 func (s *Server) cleanNode(ctx context.Context, b Backend, resp *opResponse) int {
 	deact := s.deactivateNode(ctx, b, resp.Certname)
 	resp.Steps = append(resp.Steps, deact)
+	if deact.unconfirmed {
+		return finish(resp, http.StatusBadGateway, opResultUpstreamError, deact.UpstreamStatus, "deactivation not confirmed; certificate not cleaned")
+	}
 	if deact.Status != opResultOK {
 		return finish(resp, http.StatusBadGateway, opResultUpstreamError, deact.UpstreamStatus, "deactivate failed; certificate not cleaned")
 	}
@@ -336,12 +407,20 @@ func (s *Server) resolveOwner(ctx context.Context, backends []Backend, certname 
 // ok means applied rather than queued: the reply must say processed and not
 // timed out. Only uuid, processed, timed_out and error are read from it; a
 // failed command also carries a Java stack_trace, which never reaches detail.
+// A command dropped as stale is still answered processed
+// (scf/storage.clj deactivate-node!), so the node is looked up again and must
+// show a deactivation no older than the one sent. Reads may come from a lagging
+// replica, so the lookup is retried until cfg.Timeout, counted from the
+// command, runs out.
 func (s *Server) deactivateNode(ctx context.Context, b Backend, certname string) opStep {
+	deadline := time.Now().Add(s.cfg.Timeout)
 	wait := s.commandWait()
 	query := "command=deactivate%20node&version=" + fmt.Sprint(deactivateNodeVersion) +
 		"&certname=" + url.QueryEscape(certname) +
 		"&secondsToWaitForCompletion=" + strconv.FormatFloat(wait.Seconds(), 'f', -1, 64)
-	body := map[string]string{"certname": certname, "producer_timestamp": s.now().UTC().Format(time.RFC3339Nano)}
+	// openvoxdb reports timestamps to the millisecond.
+	sent := s.now().UTC().Truncate(time.Millisecond)
+	body := map[string]string{"certname": certname, "producer_timestamp": sent.Format(time.RFC3339Nano)}
 	status, out, err := s.upstreamJSON(ctx, b, http.MethodPost, b.URL, pdbCommandPath, query, body, commandReplyLimit)
 	st := s.step(b, opDeactivate, status, nil, err)
 	if err != nil {
@@ -358,15 +437,99 @@ func (s *Server) deactivateNode(ctx context.Context, b Backend, certname string)
 	case json.Unmarshal(out, &ack) != nil:
 		st.Detail = "unreadable command reply"
 	case ack.TimedOut:
-		st.Detail = strings.TrimSpace(fmt.Sprintf("deactivation queued %s but not processed within %s; it may still apply", ack.UUID, wait))
+		st.Detail = joinWords("deactivation queued", commandUUID(ack.UUID), "but not processed within "+wait.String()+"; it may still apply")
 	case ack.Error != "":
-		st.Detail = s.redactDetail("command failed: " + ack.Error)
+		s.log.Printf("warning: %s on %q failed: %q", opDeactivate, b.Name, truncateUTF8(ack.Error, 4096))
+		st.Detail = "command failed on backend"
 	case !ack.Processed || status < 200 || status > 299:
 		st.Detail = "command not confirmed as processed"
 	default:
-		st.Status, st.Detail = opResultOK, strings.TrimSpace("command processed "+ack.UUID)
+		switch applied, err := s.awaitDeactivation(ctx, b, certname, sent, deadline); {
+		case applied:
+			st.Status, st.Detail = opResultOK, joinWords("command processed", commandUUID(ack.UUID))
+		case err != nil:
+			s.log.Printf("warning: verifying %s on %q failed: %v", opDeactivate, b.Name, err)
+			st.Detail = "deactivation could not be verified"
+		default:
+			st.Detail, st.unconfirmed = joinWords("command processed", commandUUID(ack.UUID), "but deactivation not confirmed"), true
+		}
 	}
 	return st
+}
+
+// awaitDeactivation polls until the deactivation shows or deadline passes; the
+// error is the last lookup's, if it failed. A lookup cut short by deadline
+// itself tells nothing, so the one before it decides.
+func (s *Server) awaitDeactivation(parent context.Context, b Backend, certname string, sent, deadline time.Time) (bool, error) {
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	defer cancel()
+	delay := verifyFirstDelay
+	var last error
+	looked := false
+	for {
+		applied, err := s.deactivationApplied(ctx, b, certname, sent)
+		if applied {
+			return true, nil
+		}
+		if err != nil && looked && ctx.Err() != nil && parent.Err() == nil {
+			return false, last
+		}
+		last, looked = err, true
+		if time.Until(deadline) < delay+verifyMinBudget {
+			return false, last
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false, last
+		case <-t.C:
+		}
+		delay = min(delay*2, verifyMaxDelay)
+	}
+}
+
+// deactivationApplied reports whether b holds certname deactivated at or after
+// sent.
+func (s *Server) deactivationApplied(ctx context.Context, b Backend, certname string, sent time.Time) (bool, error) {
+	recs, _, err := s.queryBackend(ctx, b, nodesPath, nodeLookupQuery(certname))
+	if err != nil {
+		return false, err
+	}
+	for _, rec := range recs {
+		if !strings.EqualFold(rec.Certname, certname) {
+			continue
+		}
+		var node struct {
+			Deactivated *string `json:"deactivated"`
+		}
+		if json.Unmarshal(rec.Raw, &node) != nil || node.Deactivated == nil {
+			return false, nil
+		}
+		at := parseTimestamp(*node.Deactivated)
+		return !at.IsZero() && !at.Before(sent), nil
+	}
+	return false, nil
+}
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// commandUUID passes on only a UUID-shaped command id.
+func commandUUID(id string) string {
+	if uuidPattern.MatchString(id) {
+		return id
+	}
+	return ""
+}
+
+func joinWords(words ...string) string {
+	var kept []string
+	for _, w := range words {
+		if w != "" {
+			kept = append(kept, w)
+		}
+	}
+	return strings.Join(kept, " ")
 }
 
 // commandWait leaves openvoxdb time to answer before the client gives up.
@@ -417,10 +580,18 @@ func (s *Server) step(b Backend, op string, status int, body []byte, err error) 
 
 func (s *Server) redactDetail(text string) string {
 	text = strings.TrimSpace(string(s.redactBackends([]byte(text))))
-	if len(text) > opDetailLimit {
-		text = text[:opDetailLimit]
+	return truncateUTF8(text, opDetailLimit)
+}
+
+// truncateUTF8 cuts text to at most limit bytes without splitting a rune.
+func truncateUTF8(text string, limit int) string {
+	if len(text) <= limit {
+		return text
 	}
-	return text
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
 }
 
 func (s *Server) upstreamJSON(ctx context.Context, b Backend, method, base, path, rawQuery string, payload any, limit int64) (int, []byte, error) {
