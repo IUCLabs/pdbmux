@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -125,6 +126,17 @@ func main() {
 func runServer(cfg Config) error {
 	logger := log.New(os.Stderr, "pdbmux: ", log.LstdFlags)
 	srv := NewServer(cfg, logger)
+	if cfg.authEnabled() {
+		store, err := openTokenStore(cfg.DatabaseURL, logger)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		srv.tokens = store
+		purgeCtx, stopPurge := context.WithCancel(context.Background())
+		defer stopPurge()
+		go srv.purgeExpiredTokens(purgeCtx, time.Hour)
+	}
 	srv.StartProbes(context.Background())
 	defer srv.StopProbes()
 
@@ -158,6 +170,21 @@ func runServer(cfg Config) error {
 	}
 }
 
+// migrationTimeout bounds the startup migration, including the wait for the
+// advisory lock another replica may hold.
+const migrationTimeout = 5 * time.Minute
+
+func openTokenStore(dsn string, logger *log.Logger) (*pgTokenStore, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTimeout)
+	defer cancel()
+	logger.Printf("connecting token store (migration timeout %s)", migrationTimeout)
+	store, err := newPGTokenStore(ctx, dsn, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		return nil, fmt.Errorf("token store: %w", err)
+	}
+	return store, nil
+}
+
 func factsTTLString(cfg Config) string {
 	s := durationString(cfg.FactsTTL)
 	switch {
@@ -179,6 +206,17 @@ func healthProbeString(cfg Config) string {
 		durationString(cfg.HealthProbeTimeout), cfg.HealthProbeFailures, cfg.HealthProbeSuccesses)
 }
 
+func authString(cfg Config) string {
+	if !cfg.authEnabled() {
+		return "disabled"
+	}
+	admin := "admin api on"
+	if cfg.AdminToken == "" {
+		admin = "admin api off"
+	}
+	return fmt.Sprintf("enabled (%s, %d protected certname patterns)", admin, len(cfg.ProtectedCertnames))
+}
+
 func printConfig(cfg Config) {
 	if p := cfg.SourcePath(); p != "" {
 		fmt.Printf("config file  : %s (loaded)\n", p)
@@ -197,6 +235,7 @@ func printConfig(cfg Config) {
 	fmt.Printf("facts_ttl    : %s\n", factsTTLString(cfg))
 	fmt.Printf("facts_cache  : %d bytes\n", cfg.CacheBytes)
 	fmt.Printf("health_probe : %s\n", healthProbeString(cfg))
+	fmt.Printf("auth         : %s\n", authString(cfg))
 	fmt.Println("backends:")
 	for _, b := range cfg.Backends {
 		fmt.Printf("  - %-8s %s\n", b.Name, b.URL)

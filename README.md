@@ -565,11 +565,57 @@ the `/pdb/query/v4/...` path per request.
 | `PDBMUX_HEALTH_PROBE_TIMEOUT` | `health_probe_timeout` (Go duration) |
 | `PDBMUX_HEALTH_PROBE_FAILURES` | `health_probe_failures` (plain integer, minimum 1) |
 | `PDBMUX_HEALTH_PROBE_SUCCESSES` | `health_probe_successes` (plain integer, minimum 1) |
+| `PDBMUX_DATABASE_URL` | `database_url`; enables [authenticated operations](#authenticated-operations) |
+| `PDBMUX_ADMIN_TOKEN` | `admin_token`; enables the admin API |
+| `PDBMUX_TOKEN_PEPPER` | `token_pepper`; required with `database_url` |
+| `PDBMUX_PROTECTED_CERTNAMES` | `protected_certnames`, as `glob,glob` |
 
 Flags: `--config`, `--listen`, `--merge`, `--health-probe`.
 
 `config init` writes to `--config`/`PDBMUX_CONFIG` when set, else to
 `$XDG_CONFIG_HOME/pdbmux/config.yaml`.
+
+## Authenticated operations
+
+Write operations on nodes are gated by short-lived bearer tokens that a Vault
+secrets engine mints through an admin API. Everything is off until
+`database_url` is set; with no auth config the anonymous `/pdb/query/v4/*`
+proxy behaves exactly as before, `/api/admin/*` answers 404 and `/pdbmux/v1/*`
+answers 503.
+
+| Key | Env var | Meaning |
+|---|---|---|
+| `database_url` | `PDBMUX_DATABASE_URL` | Postgres DSN for the token store; schema migrations run at startup |
+| `token_pepper` | `PDBMUX_TOKEN_PEPPER` | HMAC-SHA256 key; only `HMAC(token, pepper)` is stored. Required with `database_url` |
+| `admin_token` | `PDBMUX_ADMIN_TOKEN` | Bearer secret for `/api/admin/*`; unset → the admin API answers 404 |
+| `protected_certnames` | `PDBMUX_PROTECTED_CERTNAMES` | Globs (`path.Match`) that no token may ever act on, e.g. `puppet*.example,ca.example` |
+
+Admin API, `Authorization: Bearer <admin_token>`:
+
+| Method | Path | Result |
+|---|---|---|
+| `POST` | `/api/admin/tokens` | 201 `{"id":"<uuid>","token":"pdbm_…","expires_at":"<RFC3339>"}` |
+| `GET` | `/api/admin/tokens[?subject=<prefix>]` | 200 `{"tokens":[…]}` (no secrets; default prefix `vault:pdbmux:`) |
+| `DELETE` | `/api/admin/tokens/{id}` | 204, idempotent (marks the token revoked) |
+
+```json
+{"subject": "vault:pdbmux:decomm:alice",
+ "operations": ["deactivate", "delete", "ca-clean", "clean"],
+ "backends": ["pdb-a"],
+ "certname_patterns": ["*.example.com"],
+ "label": "decomm", "ttl_seconds": 900}
+```
+
+`subject` must start with `vault:pdbmux:`; `operations` must be known;
+`backends` must be configured backend names; `certname_patterns` must be
+non-empty globs, and a bare `*` is refused when `ca-clean` or `clean` is
+granted; `ttl_seconds` must be positive.
+
+Requests under `/pdbmux/v1/` carry `Authorization: Bearer pdbm_…`; a missing,
+unknown, expired or revoked token is 401, and an operation, backend or certname
+outside the token's scope (or a protected certname) is 403.
+`GET /pdbmux/metrics` exposes `pdbmux_auth_total{result}`
+(`ok`, `missing`, `invalid`, `expired`, `revoked`, `error`).
 
 ## Running
 

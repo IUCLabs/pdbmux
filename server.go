@@ -72,6 +72,10 @@ type Server struct {
 	// against the same timestamps the cache stamps entries with.
 	now func() time.Time
 
+	// tokens is nil when authenticated operations are disabled.
+	tokens     tokenStore
+	authCounts authCounters
+
 	// freshness cache (freshness merge only).
 	mu        sync.Mutex
 	freshData freshness
@@ -131,6 +135,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(metaVersionPath, s.handleMetaVersion)
 	mux.HandleFunc(metaServerTimePath, s.handleMetaServerTime)
 	mux.HandleFunc(metricsPrefix, s.handleMetrics)
+	mux.HandleFunc("GET "+selfMetricsPath, s.handleSelfMetrics)
+	mux.Handle("POST /api/admin/tokens", s.adminAuth(http.HandlerFunc(s.handleAdminMint)))
+	mux.Handle("GET /api/admin/tokens", s.adminAuth(http.HandlerFunc(s.handleAdminList)))
+	mux.Handle("DELETE /api/admin/tokens/{id}", s.adminAuth(http.HandlerFunc(s.handleAdminRevoke)))
+	mux.Handle(apiV1Prefix, s.requireToken(http.NotFoundHandler()))
 	return mux
 }
 

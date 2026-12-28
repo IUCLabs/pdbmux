@@ -1,0 +1,137 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/IUCLabs/golib/pg"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"pdbmux/migrations"
+)
+
+const migrationLockName = "pdbmux-migrations"
+
+var errTokenNotFound = errors.New("token not found")
+
+type tokenRecord struct {
+	ID               string
+	Subject          string
+	Label            string
+	TokenHash        string
+	Operations       []string
+	Backends         []string
+	CertnamePatterns []string
+	CreatedAt        time.Time
+	ExpiresAt        time.Time
+	RevokedAt        *time.Time
+	LastUsedAt       *time.Time
+}
+
+// tokenStore is the persistence the auth layer needs; tests substitute a fake.
+type tokenStore interface {
+	CreateToken(ctx context.Context, t tokenRecord) error
+	FindTokenByHash(ctx context.Context, hash string) (tokenRecord, error)
+	ListTokens(ctx context.Context, subjectPrefix string) ([]tokenRecord, error)
+	// RevokeToken is idempotent: a missing or already revoked id is not an error.
+	RevokeToken(ctx context.Context, id string, at time.Time) error
+	TouchToken(ctx context.Context, id string, at time.Time) error
+	PurgeExpiredTokens(ctx context.Context, before time.Time) (int64, error)
+}
+
+type pgTokenStore struct {
+	pool *pgxpool.Pool
+}
+
+// newPGTokenStore connects and migrates before returning, so a failure is fatal
+// rather than a half-migrated instance taking traffic.
+func newPGTokenStore(ctx context.Context, dsn string, log *slog.Logger) (*pgTokenStore, error) {
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("connect postgres: %w", err)
+	}
+	if err := pg.Migrate(ctx, pool, migrations.FS, pg.MigrateOptions{LockName: migrationLockName, Logger: log}); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return &pgTokenStore{pool: pool}, nil
+}
+
+func (p *pgTokenStore) Close() { p.pool.Close() }
+
+const tokenColumns = `id::text, subject, label, token_hash, operations, backends, certname_patterns, created_at, expires_at, revoked_at, last_used_at`
+
+func (p *pgTokenStore) CreateToken(ctx context.Context, t tokenRecord) error {
+	const q = `INSERT INTO tokens (id, subject, label, token_hash, operations, backends, certname_patterns, created_at, expires_at)
+	           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`
+	if _, err := p.pool.Exec(ctx, q, t.ID, t.Subject, t.Label, t.TokenHash, t.Operations, t.Backends, t.CertnamePatterns, t.CreatedAt, t.ExpiresAt); err != nil {
+		return fmt.Errorf("create token: %w", err)
+	}
+	return nil
+}
+
+func (p *pgTokenStore) FindTokenByHash(ctx context.Context, hash string) (tokenRecord, error) {
+	return scanToken(p.pool.QueryRow(ctx, `SELECT `+tokenColumns+` FROM tokens WHERE token_hash = $1`, hash))
+}
+
+func (p *pgTokenStore) ListTokens(ctx context.Context, subjectPrefix string) ([]tokenRecord, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+tokenColumns+` FROM tokens WHERE subject LIKE $1 ORDER BY created_at DESC`, likeEscape(subjectPrefix)+"%")
+	if err != nil {
+		return nil, fmt.Errorf("list tokens: %w", err)
+	}
+	defer rows.Close()
+	var out []tokenRecord
+	for rows.Next() {
+		t, err := scanToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (p *pgTokenStore) RevokeToken(ctx context.Context, id string, at time.Time) error {
+	if _, err := p.pool.Exec(ctx, `UPDATE tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, id, at); err != nil {
+		return fmt.Errorf("revoke token: %w", err)
+	}
+	return nil
+}
+
+func (p *pgTokenStore) TouchToken(ctx context.Context, id string, at time.Time) error {
+	_, err := p.pool.Exec(ctx, `UPDATE tokens SET last_used_at = $2 WHERE id = $1`, id, at)
+	return err
+}
+
+func (p *pgTokenStore) PurgeExpiredTokens(ctx context.Context, before time.Time) (int64, error) {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM tokens WHERE expires_at < $1`, before)
+	if err != nil {
+		return 0, fmt.Errorf("purge tokens: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanToken(r rowScanner) (tokenRecord, error) {
+	var t tokenRecord
+	err := r.Scan(&t.ID, &t.Subject, &t.Label, &t.TokenHash, &t.Operations, &t.Backends, &t.CertnamePatterns, &t.CreatedAt, &t.ExpiresAt, &t.RevokedAt, &t.LastUsedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tokenRecord{}, errTokenNotFound
+	}
+	if err != nil {
+		return tokenRecord{}, fmt.Errorf("scan token: %w", err)
+	}
+	return t, nil
+}
