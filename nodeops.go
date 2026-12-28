@@ -32,6 +32,8 @@ const (
 
 	verifyFirstDelay = 100 * time.Millisecond
 	verifyMaxDelay   = time.Second
+	// verifyMinBudget is the least time worth leaving a lookup.
+	verifyMinBudget = 50 * time.Millisecond
 	// A failed command's reply carries a full Java stack trace.
 	commandReplyLimit = 256 << 10
 )
@@ -456,24 +458,31 @@ func (s *Server) deactivateNode(ctx context.Context, b Backend, certname string)
 }
 
 // awaitDeactivation polls until the deactivation shows or deadline passes; the
-// error is the last lookup's, if it failed.
-func (s *Server) awaitDeactivation(ctx context.Context, b Backend, certname string, sent, deadline time.Time) (bool, error) {
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+// error is the last lookup's, if it failed. A lookup cut short by deadline
+// itself tells nothing, so the one before it decides.
+func (s *Server) awaitDeactivation(parent context.Context, b Backend, certname string, sent, deadline time.Time) (bool, error) {
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 	delay := verifyFirstDelay
+	var last error
+	looked := false
 	for {
 		applied, err := s.deactivationApplied(ctx, b, certname, sent)
 		if applied {
 			return true, nil
 		}
-		if time.Until(deadline) < delay {
-			return false, err
+		if err != nil && looked && ctx.Err() != nil && parent.Err() == nil {
+			return false, last
+		}
+		last, looked = err, true
+		if time.Until(deadline) < delay+verifyMinBudget {
+			return false, last
 		}
 		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return false, err
+			return false, last
 		case <-t.C:
 		}
 		delay = min(delay*2, verifyMaxDelay)

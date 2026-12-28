@@ -116,6 +116,10 @@ type fakePDB struct {
 	// deactivation state from before it, as a lagging read replica would.
 	lagLookups  int
 	preCmdDeact map[string]string
+	// hangAfter, when hang is set, is how many lookups after a command are
+	// answered before the rest hang until the caller gives up.
+	hang      bool
+	hangAfter int
 
 	cmdStatus   int
 	cmdBody     string
@@ -163,6 +167,14 @@ func (f *fakePDB) serve(w http.ResponseWriter, r *http.Request) {
 		failStatus := 0
 		if f.cmdSeen {
 			failStatus = f.lookupStatusAfterCmd
+		}
+		if f.cmdSeen && f.hang {
+			if f.hangAfter == 0 {
+				f.mu.Unlock()
+				<-r.Context().Done()
+				return
+			}
+			f.hangAfter--
 		}
 		deactivated := f.deactivated
 		if f.cmdSeen && f.lagLookups > 0 {
@@ -1104,7 +1116,7 @@ func TestOwnerOf(t *testing.T) {
 // and reads may come from a lagging replica, so the node is looked up until the
 // deactivation shows or the timeout runs out.
 func TestNodeOpDeactivationMustApply(t *testing.T) {
-	const short = 300 * time.Millisecond
+	const short = time.Second
 	cases := []struct {
 		name         string
 		report       string
@@ -1182,6 +1194,53 @@ func TestNodeOpDeactivationMustApply(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A lookup the verification deadline cuts short says nothing, so the lookup
+// before it decides the outcome.
+func TestNodeOpDeactivationLookupCutByDeadline(t *testing.T) {
+	cases := []struct {
+		name      string
+		hangAfter int
+		detail    string
+	}{
+		{"after a lookup that answered", 1, "command processed " + testCmdUUID + " but deactivation not confirmed"},
+		{"with no lookup answered", 0, "deactivation could not be verified"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00.000Z"}, nil, func(c *Config) {
+				c.Timeout = time.Second
+			})
+			e.new.lagLookups, e.new.hang, e.new.hangAfter = 1<<20, true, tc.hangAfter
+			code, resp := e.post(t, nodeOp("web1.example", opDeactivate))
+			if code != http.StatusBadGateway || resp.Detail != tc.detail {
+				t.Fatalf("%d %+v, want detail %q", code, resp, tc.detail)
+			}
+			if n := e.new.lookupsAfterCommand(); n != tc.hangAfter+1 {
+				t.Fatalf("verification lookups %d, want %d", n, tc.hangAfter+1)
+			}
+		})
+	}
+}
+
+// Polling stops rather than start a lookup with too little time left to
+// answer.
+func TestAwaitDeactivationLeavesLookupsTime(t *testing.T) {
+	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00.000Z"}, nil, nil)
+	e.new.cmdSeen, e.new.lagLookups = true, 1<<20
+	b := e.srv.cfg.Backends[0]
+	budget := verifyFirstDelay + verifyMinBudget/2
+	applied, err := e.srv.awaitDeactivation(t.Context(), b, "web1.example", testNow, time.Now().Add(budget))
+	if applied || err != nil {
+		t.Fatalf("applied %v err %v", applied, err)
+	}
+	e.new.mu.Lock()
+	n := len(e.new.calls)
+	e.new.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d lookups with %s left, want 1", n, budget)
 	}
 }
 

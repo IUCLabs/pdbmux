@@ -739,11 +739,10 @@ certificate of a node that lives on `new`. Ownership is read from PuppetDB
 records only: a node whose real owner holds no record for it yet — one that has
 not checked in there since moving — looks owned by whichever backend still holds
 a stale copy, and a token granted that backend passes the check. With the owner
-granted they run on
-`?backend=` if given (for `clean`, 404 unless that backend holds the node),
-else on the owner. A certname no backend holds — a certificate can exist
-without PuppetDB data — is cleaned by `ca-clean` on `?backend=`, and is 400
-without it. Any backend that cannot be asked fails the request with 502 and
+granted they run on `?backend=` if given (for `clean`, 404 unless that backend
+holds the node), else on the owner. A certname no backend holds — a certificate
+can exist without PuppetDB data — is cleaned by `ca-clean` on `?backend=`, and
+is 400 without it. Any backend that cannot be asked fails the request with 502 and
 nothing is changed, `?backend=` or not. This lookup is the one place a token's
 request reaches backends outside its scope, and its answer (403 rather than
 400/404/200) shows that some other backend holds the node.
