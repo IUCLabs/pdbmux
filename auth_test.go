@@ -867,10 +867,8 @@ func TestAdminListActiveFilterAndLimit(t *testing.T) {
 	}
 }
 
-func TestDenyForbiddenUniform(t *testing.T) {
-	var logs strings.Builder
+func TestDenyUniform(t *testing.T) {
 	srv, _ := newAuthServer(t, authConfig())
-	srv.log = log.New(&logs, "", 0)
 	wide := &principal{ID: "tok", Operations: []string{opDeactivate}, Backends: []string{"new"}, CertnamePatterns: []string{"web*.example", "ca.example"}}
 	attempts := []struct{ op, backend, certname string }{
 		{opDeactivate, "new", "ca.example"},
@@ -880,28 +878,25 @@ func TestDenyForbiddenUniform(t *testing.T) {
 		{opDeactivate, "new", "WEB1.example"},
 		{opDeactivate, "new", ""},
 	}
-	var bodies []string
+	var reasons []string
 	for _, a := range attempts {
 		_, err := srv.authorize(wide, a.op, a.backend, a.certname)
 		if err == nil {
 			t.Fatalf("%+v allowed", a)
 		}
-		rec := httptest.NewRecorder()
-		srv.denyForbidden(rec, wide, a.op, a.backend, a.certname, err)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("%+v: status %d", a, rec.Code)
+		resp := &opResponse{}
+		if code := deny(resp, err); code != http.StatusForbidden {
+			t.Fatalf("%+v: status %d", a, code)
 		}
-		bodies = append(bodies, rec.Body.String())
-	}
-	for _, b := range bodies {
-		if b != bodies[0] || strings.TrimSpace(b) != forbiddenMessage {
-			t.Fatalf("denial bodies differ: %q", bodies)
+		if resp.Status != opResultDenied || resp.Detail != forbiddenMessage || resp.reason != err.Error() {
+			t.Fatalf("%+v: response %+v", a, resp)
 		}
+		reasons = append(reasons, resp.reason)
 	}
-	out := logs.String()
-	for _, want := range []string{errCertnameProtected.Error(), errCertnameDenied.Error(), errOperationDenied.Error(), errBackendDenied.Error(), "token tok"} {
+	out := strings.Join(reasons, "\n")
+	for _, want := range []string{errCertnameProtected.Error(), errCertnameDenied.Error(), errOperationDenied.Error(), errBackendDenied.Error()} {
 		if !strings.Contains(out, want) {
-			t.Errorf("denial log missing %q:\n%s", want, out)
+			t.Errorf("denial reasons missing %q:\n%s", want, out)
 		}
 	}
 }

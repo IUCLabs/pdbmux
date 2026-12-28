@@ -674,11 +674,11 @@ expiry, never the token) and revoke is logged.
 
 Requests under `/pdbmux/v1/` carry `Authorization: Bearer pdbm_…`; a missing,
 malformed, unknown, expired or revoked token is 401, and an operation, backend
-or certname outside the token's scope (or a protected certname) is 403 with the
-same `forbidden` body whatever the reason, so a token cannot be used to
-enumerate protected certnames; the specific reason is logged. The
-`/pdbmux/v1` operations themselves arrive in a follow-up change: until then an
-authenticated request there answers 404.
+or certname outside the token's scope (or a protected certname) is 403. Every
+scope refusal is the same 403 whatever the reason (see
+[Node operations](#node-operations): status `denied`, detail `forbidden`), so a
+token cannot be used to enumerate protected certnames; the specific reason is
+logged.
 Certnames must already be canonical (`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`, no
 `..`); anything else is refused rather than normalised. A token's
 `last_used_at` moves at most once a minute; each replica remembers its own last

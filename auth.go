@@ -71,8 +71,12 @@ type principal struct {
 	ExpiresAt        time.Time
 }
 
+// forbiddenMessage is the only detail a scope denial gets, so a caller cannot
+// tell a protected certname from one outside its scope.
+const forbiddenMessage = "forbidden"
+
 var (
-	errForbidden          = errors.New("forbidden")
+	errForbidden          = errors.New(forbiddenMessage)
 	errOperationDenied    = fmt.Errorf("%w: operation not granted", errForbidden)
 	errBackendDenied      = fmt.Errorf("%w: backend not granted", errForbidden)
 	errCertnameDenied     = fmt.Errorf("%w: certname not granted", errForbidden)
@@ -113,7 +117,7 @@ func matchAny(patterns []string, name string) bool {
 // returns the canonical certname to act on. A certname not already in
 // canonical form is rejected, never rewritten. Every error wraps errForbidden;
 // the protected check runs last so it only fires for a name the token's scope
-// would otherwise reach, and denyForbidden gives every denial the same body.
+// would otherwise reach, and deny gives every denial the same body.
 func (s *Server) authorize(p *principal, op, backend, certname string) (string, error) {
 	if p == nil {
 		return "", errForbidden
@@ -137,20 +141,6 @@ func (s *Server) authorize(p *principal, op, backend, certname string) (string, 
 		return "", errCertnameProtected
 	}
 	return certname, nil
-}
-
-// forbiddenMessage is the only body a scope denial gets, so a caller cannot
-// tell a protected certname from one outside its scope.
-const forbiddenMessage = "forbidden"
-
-// denyForbidden logs the specific authorize error and answers a uniform 403.
-func (s *Server) denyForbidden(w http.ResponseWriter, p *principal, op, backend, certname string, err error) {
-	id := ""
-	if p != nil {
-		id = p.ID
-	}
-	s.log.Printf("auth: token %s denied op=%s backend=%q certname=%q: %v", id, op, backend, certname, err)
-	http.Error(w, forbiddenMessage, http.StatusForbidden)
 }
 
 type principalCtxKey struct{}
