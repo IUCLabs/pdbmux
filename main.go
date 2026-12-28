@@ -214,7 +214,8 @@ func authString(cfg Config) string {
 	if cfg.AdminToken == "" {
 		admin = "admin api off"
 	}
-	return fmt.Sprintf("enabled (%s, %d protected certname patterns)", admin, len(cfg.ProtectedCertnames))
+	return fmt.Sprintf("enabled (%s, %d protected certname patterns, max token ttl %s)",
+		admin, len(cfg.ProtectedCertnames), durationString(cfg.MaxTokenTTL))
 }
 
 func printConfig(cfg Config) {

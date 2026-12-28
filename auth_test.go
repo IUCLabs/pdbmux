@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,9 +20,14 @@ import (
 )
 
 const (
-	testAdminToken = "admin-secret-token"
-	testPepper     = "pepper-for-tests"
+	testAdminToken = "admin-secret-token-0123456789abcdef"
+	testPepper     = "pepper-for-tests-0123456789abcdef"
 )
+
+// testToken is a well-formed token whose body is c repeated.
+func testToken(c byte) string {
+	return tokenPrefix + strings.Repeat(string(c), tokenLength-len(tokenPrefix)-1) + "A"
+}
 
 var testNow = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
@@ -214,7 +220,7 @@ func validMintBody() map[string]any {
 		"subject":           "vault:pdbmux:decomm:alice",
 		"operations":        []string{"deactivate", "clean"},
 		"backends":          []string{"new"},
-		"certname_patterns": []string{"*.example"},
+		"certname_patterns": []string{"*.example.com"},
 		"label":             "decomm run",
 		"ttl_seconds":       900,
 	}
@@ -254,15 +260,29 @@ func TestAdminMintValidation(t *testing.T) {
 		{"bare star with clean", func(b map[string]any) { b["certname_patterns"] = []string{"*"} }, http.StatusBadRequest},
 		{"double star with ca-clean", func(b map[string]any) {
 			b["operations"] = []string{"ca-clean"}
-			b["certname_patterns"] = []string{"host*.example", "**"}
+			b["certname_patterns"] = []string{"host*.example.com", "**"}
+		}, http.StatusBadRequest},
+		{"one bad pattern among good with clean", func(b map[string]any) {
+			b["certname_patterns"] = []string{"web*.example.com", "*.com"}
 		}, http.StatusBadRequest},
 		{"bare star without clean", func(b map[string]any) {
 			b["operations"] = []string{"deactivate", "delete"}
 			b["certname_patterns"] = []string{"*"}
 		}, http.StatusCreated},
+		{"literal certname with clean", func(b map[string]any) { b["certname_patterns"] = []string{"db1.example.com"} }, http.StatusCreated},
+		{"ttl at max", func(b map[string]any) { b["ttl_seconds"] = int64(defaultMaxTokenTTL / time.Second) }, http.StatusCreated},
+		{"ttl over max", func(b map[string]any) { b["ttl_seconds"] = int64(defaultMaxTokenTTL/time.Second) + 1 }, http.StatusBadRequest},
+		{"ttl overflowing duration", func(b map[string]any) { b["ttl_seconds"] = int64(math.MaxInt64/int64(time.Second)) + 1 }, http.StatusBadRequest},
+		{"ttl max int64", func(b map[string]any) { b["ttl_seconds"] = int64(math.MaxInt64) }, http.StatusBadRequest},
 		{"zero ttl", func(b map[string]any) { b["ttl_seconds"] = 0 }, http.StatusBadRequest},
 		{"negative ttl", func(b map[string]any) { b["ttl_seconds"] = -5 }, http.StatusBadRequest},
+		{"min int64 ttl", func(b map[string]any) { b["ttl_seconds"] = int64(math.MinInt64) }, http.StatusBadRequest},
 		{"long label", func(b map[string]any) { b["label"] = strings.Repeat("l", maxLabelLength+1) }, http.StatusBadRequest},
+		{"label with control char", func(b map[string]any) { b["label"] = "decomm\nforged log line" }, http.StatusBadRequest},
+		{"long subject", func(b map[string]any) { b["subject"] = subjectPrefix + strings.Repeat("s", maxSubjectLength) }, http.StatusBadRequest},
+		{"subject with control char", func(b map[string]any) { b["subject"] = subjectPrefix + "alice\x00" }, http.StatusBadRequest},
+		{"subject with newline", func(b map[string]any) { b["subject"] = subjectPrefix + "alice\nadmin: revoked" }, http.StatusBadRequest},
+		{"unknown field", func(b map[string]any) { b["admin"] = true }, http.StatusBadRequest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -288,7 +308,7 @@ func TestAdminMintStoresOnlyHash(t *testing.T) {
 	srv, store := newAuthServer(t, authConfig())
 	rec := do(t, srv.Handler(), http.MethodPost, "/api/admin/tokens", testAdminToken, mintBody(t, func(b map[string]any) {
 		b["operations"] = []string{"clean", "deactivate", "clean"}
-		b["certname_patterns"] = []string{"Web*.Example", "web*.example"}
+		b["certname_patterns"] = []string{"Web*.Example.com", "web*.example.com"}
 	}))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
@@ -318,7 +338,7 @@ func TestAdminMintStoresOnlyHash(t *testing.T) {
 	if !slices.Equal(stored.Operations, []string{"clean", "deactivate"}) {
 		t.Fatalf("operations = %v", stored.Operations)
 	}
-	if !slices.Equal(stored.CertnamePatterns, []string{"web*.example"}) {
+	if !slices.Equal(stored.CertnamePatterns, []string{"web*.example.com"}) {
 		t.Fatalf("patterns = %v", stored.CertnamePatterns)
 	}
 
@@ -378,39 +398,128 @@ func TestAuthorize(t *testing.T) {
 	}{
 		{opDeactivate, "new", "web1.example", nil},
 		{opClean, "new", "db1.example", nil},
-		{opDeactivate, "new", "WEB2.Example", nil},
+		{opDeactivate, "new", "WEB2.Example", errCertnameInvalid},
+		{opDeactivate, "new", " web1.example", errCertnameInvalid},
+		{opDeactivate, "new", "web1.example ", errCertnameInvalid},
+		{opDeactivate, "new", "web1.example.", errCertnameInvalid},
+		{opDeactivate, "new", ".web1.example", errCertnameInvalid},
+		{opDeactivate, "new", "-web1.example", errCertnameInvalid},
+		{opDeactivate, "new", "web1..example", errCertnameInvalid},
+		{opDeactivate, "new", "web1.example%00", errCertnameInvalid},
+		{opDeactivate, "new", "web*.example", errCertnameInvalid},
+		{opDeactivate, "new", "web_1-a.example", nil},
 		{opDelete, "new", "web1.example", errOperationDenied},
 		{opDeactivate, "old", "web1.example", errBackendDenied},
 		{opDeactivate, "new", "db2.example", errCertnameDenied},
 		{opDeactivate, "new", "web1.example.evil", errCertnameDenied},
 		{opDeactivate, "new", "", errCertnameUnreadable},
-		{opDeactivate, "new", "web/1.example", errCertnameUnreadable},
+		{opDeactivate, "new", "web/1.example", errCertnameInvalid},
 		{opDeactivate, "new", "ca.example", errCertnameProtected},
 		{opDeactivate, "new", "puppet01.example", errCertnameProtected},
 	}
 	for _, tc := range cases {
 		t.Run(tc.op+"/"+tc.backend+"/"+tc.certname, func(t *testing.T) {
-			err := srv.authorize(p, tc.op, tc.backend, tc.certname)
+			got, err := srv.authorize(p, tc.op, tc.backend, tc.certname)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("authorize = %v, want %v", err, tc.want)
 			}
-			if err != nil && !errors.Is(err, errForbidden) {
-				t.Fatalf("%v does not map to forbidden", err)
+			if err != nil {
+				if !errors.Is(err, errForbidden) {
+					t.Fatalf("%v does not map to forbidden", err)
+				}
+				if got != "" {
+					t.Fatalf("denied authorize returned certname %q", got)
+				}
+				return
+			}
+			if got != tc.certname {
+				t.Fatalf("canonical certname = %q, want %q", got, tc.certname)
 			}
 		})
 	}
 
 	wide := &principal{Operations: []string{opDeactivate}, Backends: []string{"new"}, CertnamePatterns: []string{"*"}}
-	if err := srv.authorize(wide, opDeactivate, "new", "puppet.example"); !errors.Is(err, errCertnameProtected) {
+	if _, err := srv.authorize(wide, opDeactivate, "new", "puppet.example"); !errors.Is(err, errCertnameProtected) {
 		t.Fatalf("protected name allowed by wildcard role: %v", err)
 	}
-	if err := srv.authorize(nil, opDeactivate, "new", "web1.example"); !errors.Is(err, errForbidden) {
+	if _, err := srv.authorize(nil, opDeactivate, "new", "web1.example"); !errors.Is(err, errForbidden) {
 		t.Fatalf("nil principal: %v", err)
 	}
 }
 
+func TestAuthorizeProtectedNormalisedByNewServer(t *testing.T) {
+	cfg := authConfig()
+	cfg.ProtectedCertnames = []string{" Puppet*.Example ", "CA.example"}
+	srv, _ := newAuthServer(t, cfg)
+	wide := &principal{Operations: []string{opDeactivate}, Backends: []string{"new"}, CertnamePatterns: []string{"*"}}
+	for _, name := range []string{"puppet01.example", "ca.example"} {
+		if _, err := srv.authorize(wide, opDeactivate, "new", name); !errors.Is(err, errCertnameProtected) {
+			t.Fatalf("%s: %v, want protected", name, err)
+		}
+	}
+}
+
+func TestCleanSafePattern(t *testing.T) {
+	cases := map[string]bool{
+		"*.ci.example.com":   true,
+		"*.example.com":      true,
+		"web*.example.com":   true,
+		"web?.example.com":   true,
+		"[a-z]*.example.com": true,
+		"db1.example.com":    true,
+		"db1":                true,
+		"*":                  false,
+		"**":                 false,
+		"?*":                 false,
+		"*?":                 false,
+		"*.*":                false,
+		"*.*.*":              false,
+		"[!.]*":              false,
+		"[a-z0-9]*":          false,
+		"*.com":              false,
+		"*.example":          false,
+		"*example.com":       false,
+		"*.example.co?":      false,
+		"*.example.[a-z]*":   false,
+		"*.ex[a]mple.com":    false,
+		"*.example.com*":     false,
+		"*.*.example.com":    true,
+		"*.z.example":        false,
+		"*.invalid":          false,
+		"*.zz.invalid":       true,
+		"*.example..com":     false,
+		"*.-example.com":     false,
+		"*\\.example.com":    true,
+		"web*.example.com\\": false,
+	}
+	for p, want := range cases {
+		if got := cleanSafePattern(p); got != want {
+			t.Errorf("cleanSafePattern(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestMintRejectsWidePatternsWithClean(t *testing.T) {
+	wide := []string{"*", "**", "?*", "*?", "*.*", "[!.]*", "[a-z0-9]*", "*.com", "*.example"}
+	for _, op := range cleanOperations {
+		for _, p := range wide {
+			srv, store := newAuthServer(t, authConfig())
+			body := mintBody(t, func(b map[string]any) {
+				b["operations"] = []string{op}
+				b["certname_patterns"] = []string{p}
+			})
+			if rec := do(t, srv.Handler(), http.MethodPost, "/api/admin/tokens", testAdminToken, body); rec.Code != http.StatusBadRequest {
+				t.Errorf("%s with %q: status %d, want 400", op, p, rec.Code)
+			}
+			if len(store.byID) != 0 {
+				t.Errorf("%s with %q stored a token", op, p)
+			}
+		}
+	}
+}
+
 func TestRequireToken(t *testing.T) {
-	const live = "pdbm_live"
+	live, expired, revoked := testToken('l'), testToken('e'), testToken('r')
 	cases := []struct {
 		name   string
 		bearer string
@@ -418,9 +527,13 @@ func TestRequireToken(t *testing.T) {
 		result string
 	}{
 		{"missing", "", http.StatusUnauthorized, authMissing},
-		{"unknown", "pdbm_unknown", http.StatusUnauthorized, authInvalid},
-		{"expired", "pdbm_expired", http.StatusUnauthorized, authExpired},
-		{"revoked", "pdbm_revoked", http.StatusUnauthorized, authRevoked},
+		{"too short", "pdbm_unknown", http.StatusUnauthorized, authInvalid},
+		{"too long", live + "A", http.StatusUnauthorized, authInvalid},
+		{"wrong prefix", "pdbx_" + live[len(tokenPrefix):], http.StatusUnauthorized, authInvalid},
+		{"not base64url", live[:len(live)-1] + "+", http.StatusUnauthorized, authInvalid},
+		{"unknown", testToken('u'), http.StatusUnauthorized, authInvalid},
+		{"expired", expired, http.StatusUnauthorized, authExpired},
+		{"revoked", revoked, http.StatusUnauthorized, authRevoked},
 		{"valid", live, http.StatusOK, authOK},
 	}
 	for _, tc := range cases {
@@ -430,12 +543,14 @@ func TestRequireToken(t *testing.T) {
 			store.put(tokenRecord{ID: "live", Subject: "vault:pdbmux:r", TokenHash: hashToken(live, testPepper),
 				Operations: []string{opDeactivate}, Backends: []string{"new"}, CertnamePatterns: []string{"*.example"},
 				ExpiresAt: testNow.Add(time.Minute)})
-			store.put(tokenRecord{ID: "expired", TokenHash: hashToken("pdbm_expired", testPepper), ExpiresAt: testNow})
-			store.put(tokenRecord{ID: "revoked", TokenHash: hashToken("pdbm_revoked", testPepper), ExpiresAt: testNow.Add(time.Hour), RevokedAt: &revokedAt})
+			store.put(tokenRecord{ID: "expired", TokenHash: hashToken(expired, testPepper), ExpiresAt: testNow})
+			store.put(tokenRecord{ID: "revoked", TokenHash: hashToken(revoked, testPepper), ExpiresAt: testNow.Add(time.Hour), RevokedAt: &revokedAt})
 
 			var got *principal
+			var sawAuthorization bool
 			h := srv.requireToken(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got, _ = principalFrom(r.Context())
+				sawAuthorization = r.Header.Get("Authorization") != ""
 			}))
 			rec := do(t, h, http.MethodPost, apiV1Prefix+"nodes/x", tc.bearer, "")
 			if rec.Code != tc.want {
@@ -452,6 +567,9 @@ func TestRequireToken(t *testing.T) {
 					t.Fatal("handler ran for a rejected token")
 				}
 				return
+			}
+			if sawAuthorization {
+				t.Fatal("Authorization header reached the handler")
 			}
 			if got == nil || got.ID != "live" || got.Subject != "vault:pdbmux:r" || !slices.Equal(got.Operations, []string{opDeactivate}) {
 				t.Fatalf("principal = %+v", got)
@@ -471,7 +589,7 @@ func TestRequireToken(t *testing.T) {
 func TestRequireTokenStoreError(t *testing.T) {
 	srv, store := newAuthServer(t, authConfig())
 	store.err = errors.New("db down")
-	rec := do(t, srv.Handler(), http.MethodPost, apiV1Prefix+"anything", "pdbm_x", "")
+	rec := do(t, srv.Handler(), http.MethodPost, apiV1Prefix+"anything", testToken('x'), "")
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -494,6 +612,13 @@ func TestAuthDisabledByDefault(t *testing.T) {
 	if rec := do(t, h, http.MethodPost, apiV1Prefix+"nodes/x/deactivate", "pdbm_x", ""); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("v1: status %d", rec.Code)
 	}
+	for _, m := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodGet, http.MethodPost} {
+		for _, path := range []string{"/api/admin/tokens", "/api/admin/tokens/" + uuid.NewString(), "/api/admin/", "/api/admin", "/api/admin/other"} {
+			if rec := do(t, h, m, path, testAdminToken, ""); rec.Code != http.StatusNotFound {
+				t.Errorf("%s %s: status %d, want 404", m, path, rec.Code)
+			}
+		}
+	}
 }
 
 func TestSelfMetrics(t *testing.T) {
@@ -501,6 +626,10 @@ func TestSelfMetrics(t *testing.T) {
 	h := srv.Handler()
 	do(t, h, http.MethodPost, apiV1Prefix+"x", "", "")
 	do(t, h, http.MethodPost, apiV1Prefix+"x", "pdbm_nope", "")
+	do(t, h, http.MethodGet, "/api/admin/tokens", "", "")
+	do(t, h, http.MethodGet, "/api/admin/tokens", "wrong", "")
+	do(t, h, http.MethodGet, "/api/admin/tokens", "wrong", "")
+	do(t, h, http.MethodGet, "/api/admin/tokens", testAdminToken, "")
 	rec := do(t, h, http.MethodGet, selfMetricsPath, "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d", rec.Code)
@@ -511,9 +640,112 @@ func TestSelfMetrics(t *testing.T) {
 		`pdbmux_auth_total{result="missing"} 1`,
 		`pdbmux_auth_total{result="invalid"} 1`,
 		`pdbmux_auth_total{result="ok"} 0`,
+		"# TYPE pdbmux_admin_auth_total counter",
+		`pdbmux_admin_auth_total{result="missing"} 1`,
+		`pdbmux_admin_auth_total{result="invalid"} 2`,
+		`pdbmux_admin_auth_total{result="ok"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestAdminMintResponseAndAudit(t *testing.T) {
+	var logs strings.Builder
+	srv, _ := newAuthServer(t, authConfig())
+	srv.log = log.New(&logs, "", 0)
+	rec := do(t, srv.Handler(), http.MethodPost, "/api/admin/tokens", testAdminToken, mintBody(t, nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	var resp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	out := logs.String()
+	for _, want := range []string{"minted token", "id=" + resp["id"], "vault:pdbmux:decomm:alice", "[clean deactivate]", "[new]", "*.example.com", resp["expires_at"]} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("mint log missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, resp["token"]) || strings.Contains(out, resp["token"][len(tokenPrefix):]) {
+		t.Fatal("mint log leaks the plaintext token")
+	}
+
+	logs.Reset()
+	if rec := do(t, srv.Handler(), http.MethodDelete, "/api/admin/tokens/"+resp["id"], testAdminToken, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke status %d", rec.Code)
+	}
+	if !strings.Contains(logs.String(), "revoked token id="+resp["id"]) {
+		t.Fatalf("revoke not logged:\n%s", logs.String())
+	}
+}
+
+func TestAdminListLastUsedFormat(t *testing.T) {
+	srv, store := newAuthServer(t, authConfig())
+	used := time.Date(2026, 6, 1, 22, 30, 0, 0, time.FixedZone("AEST", 10*3600))
+	store.put(tokenRecord{ID: "used", Subject: "vault:pdbmux:a", CreatedAt: testNow, ExpiresAt: testNow.Add(time.Hour), LastUsedAt: &used})
+	store.put(tokenRecord{ID: "fresh", Subject: "vault:pdbmux:b", CreatedAt: testNow, ExpiresAt: testNow.Add(time.Hour)})
+	rec := do(t, srv.Handler(), http.MethodGet, "/api/admin/tokens", testAdminToken, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	var resp struct {
+		Tokens []map[string]any `json:"tokens"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, tok := range resp.Tokens {
+		got[tok["id"].(string)] = tok["last_used_at"]
+	}
+	if got["used"] != "2026-06-01T12:30:00Z" {
+		t.Fatalf("last_used_at = %v, want UTC RFC3339", got["used"])
+	}
+	if v, ok := got["fresh"]; !ok || v != nil {
+		t.Fatalf("unused last_used_at = %v (present %v), want null", v, ok)
+	}
+}
+
+func TestTouchTokenBounded(t *testing.T) {
+	srv, store := newAuthServer(t, authConfig())
+	for range cap(srv.touchSlots) {
+		srv.touchSlots <- struct{}{}
+	}
+	srv.touchToken("dropped")
+	select {
+	case id := <-store.touched:
+		t.Fatalf("touch %q ran with every slot busy", id)
+	case <-time.After(50 * time.Millisecond):
+	}
+	<-srv.touchSlots
+	srv.touchToken("ran")
+	select {
+	case id := <-store.touched:
+		if id != "ran" {
+			t.Fatalf("touched %q", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("touch did not run with a free slot")
+	}
+}
+
+func TestWellFormedToken(t *testing.T) {
+	tok, err := generateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tok) != tokenLength || !wellFormedToken(tok) {
+		t.Fatalf("minted token %q (len %d) is not well formed (want len %d)", tok, len(tok), tokenLength)
+	}
+	for _, bad := range []string{"", tokenPrefix, tok[:len(tok)-1], tok + "A", "x" + tok[1:], tok[:10] + "!" + tok[11:]} {
+		if wellFormedToken(bad) {
+			t.Errorf("wellFormedToken(%q) = true", bad)
 		}
 	}
 }

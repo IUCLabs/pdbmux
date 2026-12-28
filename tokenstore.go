@@ -40,6 +40,8 @@ type tokenStore interface {
 	ListTokens(ctx context.Context, subjectPrefix string) ([]tokenRecord, error)
 	// RevokeToken is idempotent: a missing or already revoked id is not an error.
 	RevokeToken(ctx context.Context, id string, at time.Time) error
+	// TouchToken sets last_used_at to at unless it already lies within
+	// touchInterval of at, so a busy token is not rewritten on every request.
 	TouchToken(ctx context.Context, id string, at time.Time) error
 	PurgeExpiredTokens(ctx context.Context, before time.Time) (int64, error)
 }
@@ -48,15 +50,11 @@ type pgTokenStore struct {
 	pool *pgxpool.Pool
 }
 
-// newPGTokenStore connects and migrates before returning, so a failure is fatal
-// rather than a half-migrated instance taking traffic.
+// newPGTokenStore connects, pings and migrates before returning, so a failure
+// is fatal rather than a half-migrated instance taking traffic.
 func newPGTokenStore(ctx context.Context, dsn string, log *slog.Logger) (*pgTokenStore, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	pool, err := pg.NewMigrated(ctx, dsn, migrations.FS, pg.MigrateOptions{LockName: migrationLockName, Logger: log})
 	if err != nil {
-		return nil, fmt.Errorf("connect postgres: %w", err)
-	}
-	if err := pg.Migrate(ctx, pool, migrations.FS, pg.MigrateOptions{LockName: migrationLockName, Logger: log}); err != nil {
-		pool.Close()
 		return nil, err
 	}
 	return &pgTokenStore{pool: pool}, nil
@@ -104,8 +102,12 @@ func (p *pgTokenStore) RevokeToken(ctx context.Context, id string, at time.Time)
 }
 
 func (p *pgTokenStore) TouchToken(ctx context.Context, id string, at time.Time) error {
-	_, err := p.pool.Exec(ctx, `UPDATE tokens SET last_used_at = $2 WHERE id = $1`, id, at)
-	return err
+	const q = `UPDATE tokens SET last_used_at = $2
+	           WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $3)`
+	if _, err := p.pool.Exec(ctx, q, id, at, at.Add(-touchInterval)); err != nil {
+		return fmt.Errorf("touch token: %w", err)
+	}
+	return nil
 }
 
 func (p *pgTokenStore) PurgeExpiredTokens(ctx context.Context, before time.Time) (int64, error) {

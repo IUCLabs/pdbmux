@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -27,7 +28,17 @@ const (
 	opClean      = "clean"
 
 	apiV1Prefix = "/pdbmux/v1/"
+	adminPrefix = "/api/admin/"
+
+	maxConcurrentTouches = 4
+	touchInterval        = time.Minute
 )
+
+// tokenLength is the exact length of every token generateToken mints.
+var tokenLength = len(tokenPrefix) + base64.RawURLEncoding.EncodedLen(tokenEntropyBytes)
+
+// certnameRE is the lowercase DNS-ish shape Puppet certnames take.
+var certnameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`)
 
 var knownOperations = map[string]bool{opDeactivate: true, opDelete: true, opCAClean: true, opClean: true}
 
@@ -65,7 +76,23 @@ var (
 	errCertnameDenied     = fmt.Errorf("%w: certname not granted", errForbidden)
 	errCertnameProtected  = fmt.Errorf("%w: certname is protected", errForbidden)
 	errCertnameUnreadable = fmt.Errorf("%w: certname required", errForbidden)
+	errCertnameInvalid    = fmt.Errorf("%w: certname is not a valid certname", errForbidden)
 )
+
+// validCertname reports whether name is already in canonical form; callers
+// reject anything else rather than normalising it.
+func validCertname(name string) bool {
+	return certnameRE.MatchString(name) && !strings.Contains(name, "..")
+}
+
+// wellFormedToken is a cheap shape check so garbage never reaches the store.
+func wellFormedToken(tok string) bool {
+	if len(tok) != tokenLength || !strings.HasPrefix(tok, tokenPrefix) {
+		return false
+	}
+	_, err := base64.RawURLEncoding.DecodeString(tok[len(tokenPrefix):])
+	return err == nil
+}
 
 // matchAny reports whether name matches one of the path.Match globs; a
 // malformed pattern never matches.
@@ -78,29 +105,32 @@ func matchAny(patterns []string, name string) bool {
 	return false
 }
 
-// authorize decides whether p may run op against certname on backend. Every
-// error wraps errForbidden.
-func (s *Server) authorize(p *principal, op, backend, certname string) error {
+// authorize decides whether p may run op against certname on backend and
+// returns the canonical certname to act on. A certname not already in
+// canonical form is rejected, never rewritten. Every error wraps errForbidden.
+func (s *Server) authorize(p *principal, op, backend, certname string) (string, error) {
 	if p == nil {
-		return errForbidden
+		return "", errForbidden
 	}
-	certname = strings.ToLower(strings.TrimSpace(certname))
-	if certname == "" || strings.Contains(certname, "/") {
-		return errCertnameUnreadable
+	if certname == "" {
+		return "", errCertnameUnreadable
+	}
+	if !validCertname(certname) {
+		return "", errCertnameInvalid
 	}
 	if matchAny(s.cfg.ProtectedCertnames, certname) {
-		return errCertnameProtected
+		return "", errCertnameProtected
 	}
 	if !slices.Contains(p.Operations, op) {
-		return errOperationDenied
+		return "", errOperationDenied
 	}
 	if !slices.Contains(p.Backends, backend) {
-		return errBackendDenied
+		return "", errBackendDenied
 	}
 	if !matchAny(p.CertnamePatterns, certname) {
-		return errCertnameDenied
+		return "", errCertnameDenied
 	}
-	return nil
+	return certname, nil
 }
 
 type principalCtxKey struct{}
@@ -121,8 +151,13 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 		}
 		stripForwardedHeaders(r)
 		presented, ok := bearerToken(r)
+		r.Header.Del("Authorization")
 		if !ok {
 			s.authDenied(w, authMissing)
+			return
+		}
+		if !wellFormedToken(presented) {
+			s.authDenied(w, authInvalid)
 			return
 		}
 		rec, err := s.tokens.FindTokenByHash(r.Context(), hashToken(presented, s.cfg.TokenPepper))
@@ -156,9 +191,18 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 	})
 }
 
+// touchToken records last_used_at off the request path. At most
+// maxConcurrentTouches run at once; a touch arriving while all are busy is
+// dropped, since the store only moves last_used_at once per touchInterval anyway.
 func (s *Server) touchToken(id string) {
 	at := s.now()
+	select {
+	case s.touchSlots <- struct{}{}:
+	default:
+		return
+	}
 	go func() {
+		defer func() { <-s.touchSlots }()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := s.tokens.TouchToken(ctx, id, at); err != nil {
@@ -183,10 +227,18 @@ func (s *Server) adminAuth(next http.Handler) http.Handler {
 		}
 		stripForwardedHeaders(r)
 		presented, ok := bearerToken(r)
-		if !ok || subtle.ConstantTimeCompare([]byte(presented), []byte(s.cfg.AdminToken)) != 1 {
+		r.Header.Del("Authorization")
+		if !ok {
+			s.adminAuthCounts.inc(authMissing)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if subtle.ConstantTimeCompare([]byte(presented), []byte(s.cfg.AdminToken)) != 1 {
+			s.adminAuthCounts.inc(authInvalid)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		s.adminAuthCounts.inc(authOK)
 		next.ServeHTTP(w, r)
 	})
 }

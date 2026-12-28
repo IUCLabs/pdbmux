@@ -569,6 +569,7 @@ the `/pdb/query/v4/...` path per request.
 | `PDBMUX_ADMIN_TOKEN` | `admin_token`; enables the admin API |
 | `PDBMUX_TOKEN_PEPPER` | `token_pepper`; required with `database_url` |
 | `PDBMUX_PROTECTED_CERTNAMES` | `protected_certnames`, as `glob,glob` |
+| `PDBMUX_MAX_TOKEN_TTL` | `max_token_ttl` (Go duration, default `24h`) |
 
 Flags: `--config`, `--listen`, `--merge`, `--health-probe`.
 
@@ -586,9 +587,10 @@ answers 503.
 | Key | Env var | Meaning |
 |---|---|---|
 | `database_url` | `PDBMUX_DATABASE_URL` | Postgres DSN for the token store; schema migrations run at startup |
-| `token_pepper` | `PDBMUX_TOKEN_PEPPER` | HMAC-SHA256 key; only `HMAC(token, pepper)` is stored. Required with `database_url` |
-| `admin_token` | `PDBMUX_ADMIN_TOKEN` | Bearer secret for `/api/admin/*`; unset → the admin API answers 404 |
-| `protected_certnames` | `PDBMUX_PROTECTED_CERTNAMES` | Globs (`path.Match`) that no token may ever act on, e.g. `puppet*.example,ca.example` |
+| `token_pepper` | `PDBMUX_TOKEN_PEPPER` | HMAC-SHA256 key; only `HMAC(token, pepper)` is stored. Required with `database_url`; at least 32 bytes |
+| `admin_token` | `PDBMUX_ADMIN_TOKEN` | Bearer secret for `/api/admin/*`; unset → the admin API answers 404 for every method. At least 32 bytes |
+| `protected_certnames` | `PDBMUX_PROTECTED_CERTNAMES` | Globs (`path.Match`, lowercased) that no token may ever act on, e.g. `puppet*.example,ca.example` |
+| `max_token_ttl` | `PDBMUX_MAX_TOKEN_TTL` | Longest `ttl_seconds` a mint may request (default `24h`) |
 
 Admin API, `Authorization: Bearer <admin_token>`:
 
@@ -606,16 +608,26 @@ Admin API, `Authorization: Bearer <admin_token>`:
  "label": "decomm", "ttl_seconds": 900}
 ```
 
-`subject` must start with `vault:pdbmux:`; `operations` must be known;
-`backends` must be configured backend names; `certname_patterns` must be
-non-empty globs, and a bare `*` is refused when `ca-clean` or `clean` is
-granted; `ttl_seconds` must be positive.
+Unknown fields are rejected. `subject` must start with `vault:pdbmux:`, be at
+most 256 bytes and hold no control characters (likewise `label`); `operations`
+must be known; `backends` must be configured backend names;
+`certname_patterns` must be non-empty globs; `ttl_seconds` must be between 1
+and `max_token_ttl`. When `ca-clean` or `clean` is granted every pattern must be
+a literal certname or end in a literal domain of at least two labels after its
+last wildcard (`*.ci.example.com`, `web*.example.com`), and must not match
+`a`, `zz.invalid` or `x.y.z.example`; `*`, `?*`, `*.*`, `[!.]*`, `*.com` and
+the like are refused. The mint response is sent `Cache-Control: no-store`; each
+mint (id, subject, scope, expiry, never the token) and revoke is logged.
 
 Requests under `/pdbmux/v1/` carry `Authorization: Bearer pdbm_…`; a missing,
-unknown, expired or revoked token is 401, and an operation, backend or certname
-outside the token's scope (or a protected certname) is 403.
+malformed, unknown, expired or revoked token is 401, and an operation, backend
+or certname outside the token's scope (or a protected certname) is 403.
+Certnames must already be canonical (`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`, no
+`..`); anything else is refused rather than normalised. A token's
+`last_used_at` moves at most once a minute.
 `GET /pdbmux/metrics` exposes `pdbmux_auth_total{result}`
-(`ok`, `missing`, `invalid`, `expired`, `revoked`, `error`).
+(`ok`, `missing`, `invalid`, `expired`, `revoked`, `error`) and
+`pdbmux_admin_auth_total{result}` (`ok`, `missing`, `invalid`).
 
 ## Running
 
