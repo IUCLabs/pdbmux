@@ -56,6 +56,15 @@ var exampleBackends = []Backend{
 type Backend struct {
 	Name string `yaml:"name"`
 	URL  string `yaml:"url"` // base URL only; the query path is appended per request
+
+	TLSCertFile string `yaml:"tls_cert_file,omitempty"`
+	TLSKeyFile  string `yaml:"tls_key_file,omitempty"`
+	TLSCAFile   string `yaml:"tls_ca_file,omitempty"`
+	PuppetCAURL string `yaml:"puppetca_url,omitempty"`
+}
+
+func (b Backend) hasTLS() bool {
+	return b.TLSCertFile != "" || b.TLSKeyFile != "" || b.TLSCAFile != ""
 }
 
 type Config struct {
@@ -292,6 +301,37 @@ func applyEnv(cfg *Config, getenv func(string) string) {
 			cfg.Backends = bs
 		}
 	}
+	for i := range cfg.Backends {
+		applyBackendEnv(&cfg.Backends[i], getenv)
+	}
+}
+
+// applyBackendEnv reads PDBMUX_BACKEND_<NAME>_* for one backend, NAME being the
+// backend name upper-cased with every other character turned into "_".
+func applyBackendEnv(b *Backend, getenv func(string) string) {
+	prefix := envPrefix + "BACKEND_" + envName(b.Name) + "_"
+	for suffix, field := range map[string]*string{
+		"TLS_CERT_FILE": &b.TLSCertFile,
+		"TLS_KEY_FILE":  &b.TLSKeyFile,
+		"TLS_CA_FILE":   &b.TLSCAFile,
+		"PUPPETCA_URL":  &b.PuppetCAURL,
+	} {
+		if v := getenv(prefix + suffix); v != "" {
+			*field = v
+		}
+	}
+}
+
+func envName(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z':
+			return r - 'a' + 'A'
+		case r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return r
+		}
+		return '_'
+	}, name)
 }
 
 // Parses the PDBMUX_BACKENDS form "name=url,name=url"; entries without an "=" are skipped.
@@ -355,6 +395,9 @@ func (c Config) Validate() error {
 			return fmt.Errorf("duplicate backend name %q", b.Name)
 		}
 		seen[b.Name] = true
+		if err := validateBackendUpstream(b); err != nil {
+			return err
+		}
 		if !c.SourceFactEnabled {
 			continue
 		}
@@ -405,6 +448,25 @@ func (c Config) Validate() error {
 		}
 	}
 	return c.validateAuth()
+}
+
+// validateBackendUpstream checks the TLS files load and the CA URL parses, so a
+// broken mount fails at start rather than on the first request.
+func validateBackendUpstream(b Backend) error {
+	if (b.TLSCertFile == "") != (b.TLSKeyFile == "") {
+		return fmt.Errorf("backend %q: tls_cert_file and tls_key_file must be set together", b.Name)
+	}
+	if _, err := newBackendTLSConfig(b); err != nil {
+		return fmt.Errorf("backend %q: %w", b.Name, err)
+	}
+	if b.PuppetCAURL != "" {
+		u, err := url.Parse(b.PuppetCAURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || (u.Path != "" && u.Path != "/") || u.Opaque != "" || strings.ContainsAny(b.PuppetCAURL, "?#") {
+			return fmt.Errorf("backend %q: puppetca_url must be an http(s) scheme and host[:port] only", b.Name)
+		}
+	}
+	return nil
 }
 
 func (c Config) validateAuth() error {
@@ -472,7 +534,8 @@ func writeDefaultConfig(path string) error {
 		"#   PDBMUX_HEALTH_PROBE_INTERVAL, PDBMUX_HEALTH_PROBE_TIMEOUT,\n" +
 		"#   PDBMUX_HEALTH_PROBE_FAILURES, PDBMUX_HEALTH_PROBE_SUCCESSES,\n" +
 		"#   PDBMUX_DATABASE_URL, PDBMUX_ADMIN_TOKEN, PDBMUX_TOKEN_PEPPER,\n" +
-		"#   PDBMUX_PROTECTED_CERTNAMES (glob,glob), PDBMUX_MAX_TOKEN_TTL.\n" +
+		"#   PDBMUX_PROTECTED_CERTNAMES (glob,glob), PDBMUX_MAX_TOKEN_TTL,\n" +
+		"#   PDBMUX_BACKEND_<NAME>_{TLS_CERT_FILE,TLS_KEY_FILE,TLS_CA_FILE,PUPPETCA_URL}.\n" +
 		"# facts_ttl caches merged /nodes in memory; it is capped at 30s (a larger\n" +
 		"# value is clamped) and 0 disables the cache. Fact answers are never cached.\n" +
 		"# health_probe_* polls each backend's status endpoint so queries skip a\n" +

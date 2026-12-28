@@ -547,6 +547,49 @@ health_probe_successes: 2           # consecutive successes before it is used ag
 `backends[*].url` is a **base** URL (`scheme://host[:port]`); `pdbmux` appends
 the `/pdb/query/v4/...` path per request.
 
+### Backend TLS and the Puppet CA
+
+Each backend may carry its own upstream TLS settings, used for every request to
+it — queries, health probes and [node operations](#node-operations) — and for
+its `puppetca_url`:
+
+```yaml
+backends:
+  - name: pdb-a
+    url: https://puppetdb1.example.com:8081
+    tls_cert_file: /etc/pdbmux/tls/pdbmux.crt   # client certificate (mTLS)
+    tls_key_file: /etc/pdbmux/tls/pdbmux.key
+    tls_ca_file: /etc/pdbmux/tls/ca.crt         # trust anchor; system roots when unset
+    puppetca_url: https://puppet.example.com:8140  # needed for ca-clean and clean
+```
+
+`puppetca_url` is scheme and `host[:port]` only — no path, query, fragment or
+credentials; pdbmux appends `/puppet-ca/v1/clean` itself. `tls_cert_file` and
+`tls_key_file` go together. All files are checked at start
+(a bad file fails `serve`); the client certificate and key are re-read when
+either file's modification time changes, so a rotated certificate is used from
+the next new connection, and a half-written rotation keeps the last good pair.
+The CA bundle is read once at start. Without any of these keys an `https://`
+URL uses the system roots and presents no certificate, as before.
+
+A backend with `tls_cert_file` set that answers a query or pass-through with
+401 or 403 is treated as rejecting pdbmux's certificate: the failure is logged,
+counted as a degraded round, and the client gets the stale cache or a 502
+rather than a replayed 403. Backends without a client certificate keep
+replaying a unanimous 4xx as the answer to a bad query.
+
+`PDBMUX_BACKENDS` keeps its `name=url` form. Per-backend settings come from
+`PDBMUX_BACKEND_<NAME>_TLS_CERT_FILE`, `_TLS_KEY_FILE`, `_TLS_CA_FILE` and
+`_PUPPETCA_URL`, where `<NAME>` is the backend name upper-cased with every
+character outside `A-Z0-9` replaced by `_` (`pdb-a` → `PDB_A`). They apply to
+backends from either the file or `PDBMUX_BACKENDS`; since `PDBMUX_BACKENDS`
+replaces the file's list, set the per-backend vars alongside it.
+
+pdbmux's certificate must be allowed to write: PuppetDB's
+`certificate-allowlist` (if set) must list it for `/pdb/cmd` and `/pdb/admin`,
+and the Puppet server's `auth.conf` must allow it `PUT /puppet-ca/v1/clean`
+(the shipped rule admits only certificates with the `pp_cli_auth` extension).
+
 | Env var | Overrides |
 |---|---|
 | `PDBMUX_CONFIG` | config file path (not a file key) |
@@ -570,6 +613,10 @@ the `/pdb/query/v4/...` path per request.
 | `PDBMUX_TOKEN_PEPPER` | `token_pepper`; required with `database_url` |
 | `PDBMUX_PROTECTED_CERTNAMES` | `protected_certnames`, as `glob,glob` |
 | `PDBMUX_MAX_TOKEN_TTL` | `max_token_ttl` (Go duration, default `24h`) |
+| `PDBMUX_BACKEND_<NAME>_TLS_CERT_FILE` | that backend's `tls_cert_file` |
+| `PDBMUX_BACKEND_<NAME>_TLS_KEY_FILE` | that backend's `tls_key_file` |
+| `PDBMUX_BACKEND_<NAME>_TLS_CA_FILE` | that backend's `tls_ca_file` |
+| `PDBMUX_BACKEND_<NAME>_PUPPETCA_URL` | that backend's `puppetca_url` |
 
 Flags: `--config`, `--listen`, `--merge`, `--health-probe`.
 
@@ -628,6 +675,97 @@ Certnames must already be canonical (`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`, no
 `GET /pdbmux/metrics` exposes `pdbmux_auth_total{result}`
 (`ok`, `missing`, `invalid`, `expired`, `revoked`, `error`) and
 `pdbmux_admin_auth_total{result}` (`ok`, `missing`, `invalid`).
+
+### Node operations
+
+All are `POST` (anything else is 405) with an empty body:
+
+| Path | Upstream call |
+|---|---|
+| `/pdbmux/v1/nodes/{certname}/deactivate` | PuppetDB `POST /pdb/cmd/v1?command=deactivate%20node&version=3&certname=<c>&secondsToWaitForCompletion=<s>`, body `{"certname":"<c>","producer_timestamp":"<now>"}` |
+| `/pdbmux/v1/nodes/{certname}/delete` | PuppetDB `POST /pdb/admin/v1/cmd`, body `{"command":"delete","version":1,"payload":{"certname":"<c>"}}` |
+| `/pdbmux/v1/nodes/{certname}/ca-clean` | Puppet CA `PUT /puppet-ca/v1/clean`, body `{"certnames":["<c>"]}` |
+| `/pdbmux/v1/nodes/{certname}/clean` | `deactivate`, then `ca-clean` |
+
+`clean` is its own scope: the token needs `clean`, not `deactivate` and
+`ca-clean`. pdbmux waits for PuppetDB to process the deactivation — up to
+four fifths of `timeout`, so PuppetDB answers before pdbmux gives up — and
+counts it done only when the reply says `"processed": true` and
+`"timed_out": false`. One still queued when the wait ends is `upstream_error`
+("deactivation queued … but not processed within …; it may still apply"); one
+PuppetDB processed but failed is `upstream_error` with its `error` text
+(`command failed: …`, never the Java `stack_trace`); a reply that cannot be
+read is `upstream_error` ("unreadable command reply"). In every such case
+`clean` leaves the certificate alone. PuppetDB drops a deactivation as stale,
+still answering success, when it already holds a facts, catalog or report
+record for the node newer than the command's `producer_timestamp` (pdbmux's
+clock), so a node that checks in again stays active.
+
+**Backend.** `?backend=<name>` picks one. Otherwise pdbmux asks every backend
+the token is granted for the certname in any node state (deactivated nodes
+included) and uses the one holding it, the newest report winning when several
+do. `deactivate`, `delete` and `clean` act on that one owner backend only;
+copies of the node on other backends are left as they are and age out under
+those backends' own `node-ttl`. If any of the backends asked cannot be asked
+the request fails with 502 and nothing is changed, since the missing answer
+might name the true owner; pass `?backend=` to act regardless. A certname no
+granted backend holds is 404 for `deactivate`, `delete` and `clean` — pdbmux
+never sends a command that would create the node. An explicit backend is also
+checked for the node before `deactivate`, `delete` or `clean`.
+
+`ca-clean` looks the node up differently, because backends may share a CA
+(`puppetca_url`): it asks **every** configured backend, granted or not, finds
+the owner by the same newest-report rule, and is refused (403, audit reason
+`node owned by a backend not granted`) unless the token is granted that owner,
+whether or not `?backend=` is given. So a token granted only `old` cannot
+revoke the certificate of a node that lives on `new`. With a granted owner it
+runs on `?backend=` if given, else on the owner. A certname no backend holds —
+a certificate can exist without PuppetDB data — is cleaned on `?backend=`, and
+is 400 without it. Any backend that cannot be asked fails the request with 502
+and nothing is changed, `?backend=` or not. This lookup is the one place a
+token's request reaches backends outside its scope, and its answer (403 rather
+than 400/200) shows that some other backend holds the node.
+
+`ca-clean` and `clean` need the backend's `puppetca_url` (400 otherwise,
+before anything is changed).
+
+**Authorization** runs before any lookup: operation, certname and
+protected-certname checks, and the backend grant for `?backend=` or, without
+it, at least one granted backend. A `?backend=` naming no configured backend
+gets the same 403 as one not granted (audit reason `unknown backend`), so
+backend names cannot be probed. Apart from the `ca-clean` owner lookup above,
+only granted backends are ever asked for the node, so a node held only on
+backends outside the token's scope answers exactly as an unknown one. Every
+refusal is the same 403 with `detail` `forbidden`; which check failed is in
+the audit line.
+
+**Response**, always JSON:
+
+```json
+{"operation": "clean", "certname": "web1.example.com", "backend": "pdb-a",
+ "status": "partial", "upstream_status": 500,
+ "detail": "deactivated but certificate clean failed",
+ "steps": [
+   {"operation": "deactivate", "status": "ok", "upstream_status": 200, "detail": "command processed <uuid>"},
+   {"operation": "ca-clean", "status": "upstream_error", "upstream_status": 500, "detail": "Error while cleaning certs: …"}]}
+```
+
+| `status` | HTTP | Meaning |
+|---|---|---|
+| `ok` | 200 | done; for `clean`, a certificate already absent still counts |
+| `not_found` | 404 | node not on the backend, or (`ca-clean`) no such certificate |
+| `denied` | 403 | outside the token's scope; the audit line says which check |
+| `bad_request` | 400 | no `puppetca_url`, or `ca-clean` of a node no backend holds without `?backend=` |
+| `upstream_error` | 502 | the backend failed or answered non-2xx; the operation may not have been applied, and `clean` did not touch the certificate |
+| `partial` | 502 | `clean` deactivated the node but the CA clean failed |
+
+Upstream text in `detail` has backend addresses redacted; a backend that could
+not be reached at all is `backend unreachable`, the transport error going to the
+log only. Commands are never sent on to a redirect target: a 3xx is
+`upstream_error`. Each request logs one line — `audit: subject=… token_id=…
+operation=… certname=… backend=… result=… http_status=… upstream_status=…`,
+plus `reason=…` on a refusal — and never the token. `GET /pdbmux/metrics`
+adds `pdbmux_operation_total{operation,backend,result}`.
 
 ## Running
 

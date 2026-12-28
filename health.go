@@ -135,14 +135,15 @@ func classifyProbe(err error) probeOutcome {
 // it is currently answering. A nil *prober means probing is disabled and every
 // method is a no-op reporting every backend healthy.
 type prober struct {
-	backends  []Backend
-	path      string
-	interval  time.Duration
-	failures  int
-	successes int
-	client    *http.Client
-	log       *log.Logger
-	now       func() time.Time
+	backends   []Backend
+	path       string
+	interval   time.Duration
+	failures   int
+	successes  int
+	timeout    time.Duration
+	transports map[string]http.RoundTripper
+	log        *log.Logger
+	now        func() time.Time
 
 	mu     sync.Mutex
 	states map[string]*probeState
@@ -157,15 +158,16 @@ func newProber(cfg Config, logger *log.Logger) *prober {
 		return nil
 	}
 	p := &prober{
-		backends:  append([]Backend(nil), cfg.Backends...),
-		path:      cfg.HealthProbePath,
-		interval:  cfg.HealthProbeInterval,
-		failures:  cfg.HealthProbeFailures,
-		successes: cfg.HealthProbeSuccesses,
-		client:    &http.Client{Timeout: cfg.HealthProbeTimeout},
-		log:       logger,
-		now:       time.Now,
-		states:    make(map[string]*probeState, len(cfg.Backends)),
+		backends:   append([]Backend(nil), cfg.Backends...),
+		path:       cfg.HealthProbePath,
+		interval:   cfg.HealthProbeInterval,
+		failures:   cfg.HealthProbeFailures,
+		successes:  cfg.HealthProbeSuccesses,
+		timeout:    cfg.HealthProbeTimeout,
+		transports: newBackendTransports(cfg.Backends, logger),
+		log:        logger,
+		now:        time.Now,
+		states:     make(map[string]*probeState, len(cfg.Backends)),
 	}
 	// A backend nobody has probed yet counts as healthy, so a restart never
 	// drops traffic while the first round runs.
@@ -194,7 +196,7 @@ func (p *prober) Stop() {
 	}
 	p.stopOnce.Do(p.cancel)
 	p.wg.Wait()
-	p.client.CloseIdleConnections()
+	closeIdle(p.transports)
 }
 
 func (p *prober) loop(ctx context.Context, b Backend) {
@@ -333,7 +335,8 @@ func (p *prober) probe(ctx context.Context, b Backend) error {
 	if err != nil {
 		return err
 	}
-	resp, err := p.client.Do(req)
+	client := &http.Client{Timeout: p.timeout, Transport: p.transports[b.Name]}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

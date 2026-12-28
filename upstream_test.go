@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -663,5 +665,139 @@ func TestHandler_CachedSuccessContentTypeMatchesUpstream(t *testing.T) {
 		if got := rec.Header().Get("Content-Type"); got != upstreamJSONContentType {
 			t.Errorf("%s Content-Type = %q, want %q", label, got, upstreamJSONContentType)
 		}
+	}
+}
+
+func withClientCert(t *testing.T, cfg Config) Config {
+	t.Helper()
+	pki := newTestPKI(t)
+	for i := range cfg.Backends {
+		cfg.Backends[i].TLSCertFile, cfg.Backends[i].TLSKeyFile = pki.certFile, pki.keyFile
+	}
+	return cfg
+}
+
+func TestBackendUpstreamError_MarksAuthOnlyWithClientCert(t *testing.T) {
+	mtls := Backend{Name: "a", TLSCertFile: "cert.pem", TLSKeyFile: "key.pem"}
+	plain := Backend{Name: "a"}
+	for _, tc := range []struct {
+		b       Backend
+		path    string
+		status  int
+		auth    bool
+		refusal bool
+	}{
+		{mtls, nodesPath, http.StatusUnauthorized, true, false},
+		{mtls, nodesPath, http.StatusForbidden, true, false},
+		{mtls, metaVersionPath, http.StatusForbidden, true, false},
+		{mtls, nodesPath, http.StatusBadRequest, false, true},
+		{mtls, nodesPath, http.StatusNotFound, false, true},
+		{mtls, "/metrics/v2/list", http.StatusForbidden, false, true},
+		{mtls, "/metrics/v2/read/java.lang:type=Memory", http.StatusUnauthorized, false, true},
+		{plain, nodesPath, http.StatusUnauthorized, false, true},
+		{plain, nodesPath, http.StatusForbidden, false, true},
+	} {
+		ue := backendUpstreamError(tc.b, tc.path, tc.status, "text/plain", []byte("no"))
+		if ue.backendAuth != tc.auth || clientRefusal(ue) != tc.refusal {
+			t.Errorf("cert=%v %s status=%d: backendAuth=%v refusal=%v", tc.b.TLSCertFile != "", tc.path, tc.status, ue.backendAuth, clientRefusal(ue))
+		}
+	}
+}
+
+func TestBackendAuthRepliesAreNotAnswers(t *testing.T) {
+	mtls := Backend{Name: "a", TLSCertFile: "cert.pem", TLSKeyFile: "key.pem"}
+	rejected := backendUpstreamError(mtls, nodesPath, http.StatusForbidden, "text/plain", []byte("cert not allowed"))
+	if got := unanimousUpstreamError([]*upstreamError{rejected, rejected}); got != nil {
+		t.Fatalf("unanimous backend auth failure replayed: %v", got)
+	}
+	if err := peerOutcome([]*upstreamError{rejected, rejected}); !errors.Is(err, errAllBackendsFailed) {
+		t.Fatalf("peer outcome %v, want gateway failure", err)
+	}
+	notHere := newUpstreamError(http.StatusNotFound, "text/plain", []byte("not found"))
+	if err := ownerOutcome([]*upstreamError{rejected, notHere}); err != error(notHere) {
+		t.Fatalf("owner outcome %v, want the fallback's reply", err)
+	}
+	if err := ownerOutcome([]*upstreamError{rejected}); !errors.Is(err, errAllBackendsFailed) {
+		t.Fatalf("owner outcome %v, want gateway failure", err)
+	}
+}
+
+// A backend refusing pdbmux's client certificate answers 403 on every route; it
+// is an outage, so it is logged, counted as partial and answered with a 502.
+func TestHandler_BackendRejectingClientCertIsAnOutage(t *testing.T) {
+	a := newFakeBackend(t, `[]`, `[]`)
+	b := newFakeBackend(t, `[]`, `[]`)
+	a.reject, a.rejectBody = http.StatusForbidden, "certificate not in allowlist"
+	b.reject, b.rejectBody = http.StatusForbidden, "certificate not in allowlist"
+	var logs strings.Builder
+	srv := NewServer(withClientCert(t, testConfig(a.srv.URL, b.srv.URL, mergeStatic)), log.New(&logs, "", 0))
+
+	rec := doGet(t, srv.Handler(), nodesPath, "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+	if seen, contributed, configured, rounds, _ := srv.partial.snapshot(); !seen || contributed != 0 || configured != 2 || rounds != 1 {
+		t.Fatalf("partial = %v %d/%d rounds %d, want a degraded round", seen, contributed, configured, rounds)
+	}
+	if !strings.Contains(logs.String(), "warning:") || !strings.Contains(logs.String(), "client certificate") {
+		t.Fatalf("backend auth failure not logged as a warning:\n%s", logs.String())
+	}
+
+	rec = doGet(t, srv.Handler(), resourcesPath, "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("pass-through status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+	rec = doGet(t, srv.Handler(), metaVersionPath, "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("meta status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Outside /pdb/ a 403 is the backend's own policy for the route, not a refusal
+// of pdbmux's certificate, so it is replayed.
+func TestHandler_MetricsForbiddenWithClientCertIsReplayed(t *testing.T) {
+	a := newFakeBackend(t, `[]`, `[]`)
+	b := newFakeBackend(t, `[]`, `[]`)
+	a.reject, a.rejectBody = http.StatusForbidden, "metrics list disabled"
+	b.reject, b.rejectBody = http.StatusForbidden, "metrics list disabled"
+	srv := NewServer(withClientCert(t, testConfig(a.srv.URL, b.srv.URL, mergeStatic)), log.New(io.Discard, "", 0))
+	if rec := doGet(t, srv.Handler(), "/metrics/v2/list", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want the 403 replayed: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Without a client certificate the same unanimous 403 is still the estate's
+// answer to the request.
+func TestHandler_UnanimousForbiddenWithoutClientCertIsReplayed(t *testing.T) {
+	a := newFakeBackend(t, `[]`, `[]`)
+	b := newFakeBackend(t, `[]`, `[]`)
+	a.reject, a.rejectBody = http.StatusForbidden, "denied"
+	b.reject, b.rejectBody = http.StatusForbidden, "denied"
+	srv := newTestServer(testConfig(a.srv.URL, b.srv.URL, mergeStatic))
+	if rec := doGet(t, srv.Handler(), nodesPath, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want the 403 replayed", rec.Code)
+	}
+	if _, _, _, rounds, _ := srv.partial.snapshot(); rounds != 0 {
+		t.Fatalf("a refusal counted %d degraded rounds", rounds)
+	}
+}
+
+func TestHandler_BackendRejectingClientCertFallsBackToStale(t *testing.T) {
+	a := newFakeBackend(t, `[`+node("old", "2026-01-01T00:00:00.000Z")+`]`, `[]`)
+	b := newFakeBackend(t, `[]`, `[]`)
+	srv, clk := newCachedServer(t, withClientCert(t, cacheTestConfig(a.srv.URL, b.srv.URL)))
+
+	if warm := doGet(t, srv.Handler(), nodesPath, ""); warm.Code != http.StatusOK {
+		t.Fatalf("warm-up status %d", warm.Code)
+	}
+	clk.advance(31 * time.Second)
+	a.reject, a.rejectBody = http.StatusUnauthorized, "no"
+	b.reject, b.rejectBody = http.StatusUnauthorized, "no"
+	rec := doGet(t, srv.Handler(), nodesPath, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "old") {
+		t.Fatalf("stale fallback = %d %s", rec.Code, rec.Body.String())
+	}
+	if serving, _, _ := srv.stale.snapshot(); !serving {
+		t.Error("backend auth failure did not mark the cache as serving stale")
 	}
 }

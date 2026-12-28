@@ -240,5 +240,11 @@ func printConfig(cfg Config) {
 	fmt.Println("backends:")
 	for _, b := range cfg.Backends {
 		fmt.Printf("  - %-8s %s\n", b.Name, b.URL)
+		if b.hasTLS() {
+			fmt.Printf("    tls: cert=%s key=%s ca=%s\n", b.TLSCertFile, b.TLSKeyFile, b.TLSCAFile)
+		}
+		if b.PuppetCAURL != "" {
+			fmt.Printf("    puppetca: %s\n", b.PuppetCAURL)
+		}
 	}
 }

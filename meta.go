@@ -55,7 +55,7 @@ func (s *Server) rawBackend(ctx context.Context, b Backend, path, rawQuery strin
 	if err != nil {
 		return rawResult{name: b.Name, err: err}
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.clientFor(b.Name).Do(req)
 	if err != nil {
 		return rawResult{name: b.Name, err: err}
 	}
@@ -86,7 +86,7 @@ func (s *Server) aliveRaw(w http.ResponseWriter, results []rawResult, path strin
 		alive = append(alive, res)
 	}
 	if len(alive) == 0 {
-		s.writeUpstreamError(w, peerOutcome(rawUpstreamErrors(results)))
+		s.writeUpstreamError(w, peerOutcome(s.rawUpstreamErrors(results, path)))
 		return nil, false
 	}
 	return alive, true
@@ -94,13 +94,14 @@ func (s *Server) aliveRaw(w http.ResponseWriter, results []rawResult, path strin
 
 // rawUpstreamErrors reduces a raw fan-out to one entry per backend, nil where
 // the backend answered 2xx or never answered at all.
-func rawUpstreamErrors(results []rawResult) []*upstreamError {
+func (s *Server) rawUpstreamErrors(results []rawResult, path string) []*upstreamError {
 	errs := make([]*upstreamError, len(results))
 	for i, res := range results {
 		if res.err != nil || res.ok() {
 			continue
 		}
-		errs[i] = newUpstreamError(res.status, res.contentType, res.body)
+		b, _ := s.backendByName(res.name)
+		errs[i] = backendUpstreamError(b, path, res.status, res.contentType, res.body)
 	}
 	return errs
 }

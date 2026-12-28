@@ -5,11 +5,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
 // upstreamBodyLimit caps how much of a backend's error body is kept for replay.
 const upstreamBodyLimit = 8 << 10
+
+// pdbRoutePrefix is where every route sits that a backend guards with its
+// client-certificate allowlist.
+const pdbRoutePrefix = "/pdb/"
 
 // redactedBackend stands in for anything naming a backend in a replayed body.
 const redactedBackend = "<backend>"
@@ -22,6 +27,9 @@ type upstreamError struct {
 	status      int
 	contentType string
 	body        []byte
+	// backendAuth marks a 401/403 from a backend pdbmux authenticates to with a
+	// client certificate: the backend refusing pdbmux, not the request.
+	backendAuth bool
 }
 
 func newUpstreamError(status int, contentType string, body []byte) *upstreamError {
@@ -32,7 +40,28 @@ func newUpstreamError(status int, contentType string, body []byte) *upstreamErro
 }
 
 func (e *upstreamError) Error() string {
+	if e.backendAuth {
+		return fmt.Sprintf("HTTP %d (backend rejected pdbmux's client certificate): %s", e.status, strings.TrimSpace(string(e.body)))
+	}
 	return fmt.Sprintf("HTTP %d: %s", e.status, strings.TrimSpace(string(e.body)))
+}
+
+// backendUpstreamError is newUpstreamError for a reply from b to path. With a
+// client certificate configured, a 401 or 403 on a /pdb/ route is b refusing
+// pdbmux's identity and says nothing about the request; elsewhere, such as the
+// /metrics pass-through, a 403 is the backend's own policy for that route.
+func backendUpstreamError(b Backend, path string, status int, contentType string, body []byte) *upstreamError {
+	ue := newUpstreamError(status, contentType, body)
+	ue.backendAuth = b.TLSCertFile != "" && strings.HasPrefix(path, pdbRoutePrefix) &&
+		(status == http.StatusUnauthorized || status == http.StatusForbidden)
+	return ue
+}
+
+// explained reports whether ue is a reply that can stand as the client's
+// answer: a backend that refused pdbmux itself explained nothing about the
+// request, so it counts as a backend that did not answer.
+func explained(ue *upstreamError) bool {
+	return ue != nil && !ue.backendAuth && replayableStatus(ue.status)
 }
 
 // replayableStatus reports whether a status is an error a backend explained and
@@ -70,7 +99,7 @@ func replayableStatus(status int) bool {
 func unanimousUpstreamError(errs []*upstreamError) *upstreamError {
 	var first *upstreamError
 	for _, ue := range errs {
-		if ue == nil || !replayableStatus(ue.status) {
+		if !explained(ue) {
 			return nil
 		}
 		if first == nil {
@@ -135,7 +164,7 @@ func peerOutcome(errs []*upstreamError) error {
 // pdbmux's own gateway error.
 func ownerOutcome(replies []*upstreamError) error {
 	for _, ue := range replies {
-		if ue != nil && replayableStatus(ue.status) {
+		if explained(ue) {
 			return ue
 		}
 	}
@@ -163,13 +192,14 @@ func backendUpstreamErrors(results []backendResult) []*upstreamError {
 //
 // Every 4xx openvoxdb answers a fan-out with is about the request, including the
 // 403 on /metrics/v2/list, which is that backend's own policy rather than an
-// authentication failure. That holds only while pdbmux presents no client
-// certificate: authenticate to backends and a rejected certificate becomes a
-// 403 on every route at once, which this would read as a healthy estate refusing
-// a bad query and hide a total outage behind a replayed 403.
+// authentication failure. That holds only for a backend pdbmux presents no
+// client certificate to: one that has a certificate configured and rejects it
+// answers 401/403 on every route at once, so those replies are marked
+// backendAuth and are a backend outage — logged, counted as degraded and
+// answered from the cache or with a 502 — never a refusal of the query.
 func clientRefusal(err error) bool {
 	var ue *upstreamError
-	return errors.As(err, &ue) && ue != nil && ue.status < 500
+	return errors.As(err, &ue) && ue != nil && !ue.backendAuth && ue.status < 500
 }
 
 // writeUpstreamError answers a round that produced no records. An upstream
@@ -243,11 +273,20 @@ func foldASCII(s string) string {
 // of another behind. The configured name is deliberately absent — no backend
 // knows it, and names are short enough to match ordinary words.
 func backendTerms(b Backend) []string {
-	terms := []string{}
-	if b.URL != "" {
-		terms = append(terms, strings.TrimRight(b.URL, "/"))
+	terms := urlTerms(b.URL)
+	if b.PuppetCAURL != "" {
+		terms = append(terms, urlTerms(b.PuppetCAURL)...)
+		slices.SortStableFunc(terms, func(x, y string) int { return len(y) - len(x) })
 	}
-	u, err := url.Parse(b.URL)
+	return terms
+}
+
+func urlTerms(raw string) []string {
+	terms := []string{}
+	if raw != "" {
+		terms = append(terms, strings.TrimRight(raw, "/"))
+	}
+	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return terms
 	}

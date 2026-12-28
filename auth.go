@@ -77,6 +77,8 @@ var (
 	errCertnameProtected  = fmt.Errorf("%w: certname is protected", errForbidden)
 	errCertnameUnreadable = fmt.Errorf("%w: certname required", errForbidden)
 	errCertnameInvalid    = fmt.Errorf("%w: certname is not a valid certname", errForbidden)
+	errBackendUnknown     = fmt.Errorf("%w: unknown backend", errForbidden)
+	errOwnerDenied        = fmt.Errorf("%w: node owned by a backend not granted", errForbidden)
 )
 
 // validCertname reports whether name is already in canonical form; callers
