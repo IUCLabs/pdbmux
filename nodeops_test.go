@@ -435,7 +435,6 @@ func TestNodeOpOwnerRouting(t *testing.T) {
 		{"unknown node delete", nil, nil, nodeOp("web1.example", opDelete), http.StatusNotFound, ""},
 		{"unknown node ca-clean needs backend", nil, nil, nodeOp("web1.example", opCAClean), http.StatusBadRequest, ""},
 		{"unknown node ca-clean with backend", nil, nil, nodeOp("web1.example", opCAClean) + "?backend=old", http.StatusOK, "old"},
-		{"unknown backend name", nil, nil, nodeOp("web1.example", opDeactivate) + "?backend=nope", http.StatusBadRequest, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -471,23 +470,34 @@ func TestNodeOpLookupFailure(t *testing.T) {
 		name     string
 		newNodes map[string]string
 		target   string
+		backend  string
+		detail   string
 	}{
-		{"nobody holds it", nil, nodeOp("web1.example", opDeactivate)},
-		{"holder answers, another backend does not", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opDeactivate)},
-		{"holder answers, clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opClean)},
-		{"holder answers, ca-clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opCAClean)},
+		{"nobody holds it", nil, nodeOp("web1.example", opDeactivate), "", "node lookup failed on a backend; pass ?backend="},
+		{"holder answers, another backend does not", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opDeactivate),
+			"", "node lookup failed on a backend; pass ?backend="},
+		{"holder answers, clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opClean),
+			"", "node lookup failed on a backend; pass ?backend="},
+		{"holder answers, ca-clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opCAClean),
+			"", "node lookup failed on a backend"},
+		{"explicit backend unreachable", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opDeactivate) + "?backend=old",
+			"old", "node lookup failed on backend"},
+		{"explicit backend unreachable, clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opClean) + "?backend=old",
+			"old", "node lookup failed on backend"},
+		{"other backend unreachable, explicit ca-clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opCAClean) + "?backend=new",
+			"new", "node lookup failed on a backend"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newOpsEnv(t, tc.newNodes, nil, func(c *Config) { c.Backends[1].URL = "http://127.0.0.1:1" })
 			code, resp := e.post(t, tc.target)
-			if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || resp.Backend != "" {
+			if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || resp.Backend != tc.backend {
 				t.Fatalf("%d %+v", code, resp)
 			}
-			if resp.Detail != "node lookup failed on a backend; pass ?backend=" {
-				t.Fatalf("detail %q", resp.Detail)
+			if resp.Detail != tc.detail {
+				t.Fatalf("detail %q, want %q", resp.Detail, tc.detail)
 			}
-			if len(e.new.mutations()) != 0 {
+			if len(e.new.mutations())+len(e.old.mutations()) != 0 {
 				t.Fatal("acted without knowing the owner")
 			}
 		})
@@ -599,8 +609,9 @@ func TestNodeOpAuthorization(t *testing.T) {
 
 // A node held only on a backend the token is not granted answers exactly as a
 // node held nowhere, and the ungranted backend is never asked.
+// ca-clean is the exception, see TestNodeOpCACleanOwnerScope.
 func TestNodeOpUngrantedHolderLooksUnknown(t *testing.T) {
-	for _, op := range []string{opDeactivate, opDelete, opClean, opCAClean} {
+	for _, op := range []string{opDeactivate, opDelete, opClean} {
 		t.Run(op, func(t *testing.T) {
 			e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
 			e.grant(allOps(), []string{"old"}, []string{"*.example"})
@@ -745,5 +756,129 @@ func TestCertReloaderPicksUpRotation(t *testing.T) {
 	c, err := r.getClientCertificate(nil)
 	if err != nil || !bytes.Equal(b.Certificate[0], c.Certificate[0]) {
 		t.Fatalf("last good certificate not kept (err %v)", err)
+	}
+}
+
+func TestNodeOpUnknownBackendIsDenied(t *testing.T) {
+	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+	e.grant(allOps(), []string{"old"}, []string{"*.example"})
+	unknownCode, unknownBody := e.raw(t, nodeOp("web1.example", opDeactivate)+"?backend=nope")
+	ungrantedCode, ungrantedBody := e.raw(t, nodeOp("web1.example", opDeactivate)+"?backend=new")
+	if unknownCode != http.StatusForbidden || unknownCode != ungrantedCode ||
+		strings.ReplaceAll(unknownBody, `"nope"`, `"new"`) != ungrantedBody {
+		t.Fatalf("unknown %d %s; ungranted %d %s", unknownCode, unknownBody, ungrantedCode, ungrantedBody)
+	}
+	logs := e.logs.String()
+	if !strings.Contains(logs, `backend="nope" result=denied http_status=403 upstream_status=0 reason="forbidden: unknown backend"`) {
+		t.Fatalf("audit lacks the unknown backend:\n%s", logs)
+	}
+	if e.new.lookups()+e.old.lookups()+len(e.new.mutations())+len(e.old.mutations()) != 0 {
+		t.Fatal("an unknown backend request reached a backend")
+	}
+	if c := e.srv.opCounts.get(opDeactivate, "", opResultDenied); c != 1 {
+		t.Fatalf("unknown backend counted under its own label: %d", c)
+	}
+
+	code, _ := e.post(t, nodeOp("WEB1.example", opDeactivate)+"?backend=nope")
+	if code != http.StatusForbidden || !strings.Contains(e.logs.String(), fmt.Sprintf("reason=%q", errCertnameInvalid.Error())) {
+		t.Fatalf("backend-independent checks did not run first: %d\n%s", code, e.logs.String())
+	}
+}
+
+// Backends may share a CA, so ca-clean asks every backend who owns the node and
+// requires the token to be granted the owner.
+func TestNodeOpCACleanOwnerScope(t *testing.T) {
+	older, newer := "2026-01-01T00:00:00Z", "2026-05-01T00:00:00Z"
+	cases := []struct {
+		name               string
+		newNodes, oldNodes map[string]string
+		granted            []string
+		query              string
+		newDown            bool
+		code               int
+		backend            string
+	}{
+		{"owner ungranted, explicit granted backend", map[string]string{"web1.example": older}, nil, []string{"old"}, "?backend=old", false,
+			http.StatusForbidden, "old"},
+		{"owner ungranted", map[string]string{"web1.example": older}, nil, []string{"old"}, "", false, http.StatusForbidden, ""},
+		{"owner ungranted, stale copy on granted backend", map[string]string{"web1.example": newer}, map[string]string{"web1.example": older},
+			[]string{"old"}, "", false, http.StatusForbidden, ""},
+		{"owner granted, stale copy on ungranted backend", map[string]string{"web1.example": older}, map[string]string{"web1.example": newer},
+			[]string{"old"}, "", false, http.StatusOK, "old"},
+		{"held nowhere, explicit backend", nil, nil, []string{"old"}, "?backend=old", false, http.StatusOK, "old"},
+		{"held nowhere", nil, nil, []string{"old"}, "", false, http.StatusBadRequest, ""},
+		{"owner granted, explicit other backend", map[string]string{"web1.example": older}, nil, []string{"new", "old"}, "?backend=old", false,
+			http.StatusOK, "old"},
+		{"ungranted backend unreachable", nil, nil, []string{"old"}, "?backend=old", true, http.StatusBadGateway, "old"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newOpsEnv(t, tc.newNodes, tc.oldNodes, func(c *Config) {
+				c.Backends[1].PuppetCAURL = c.Backends[0].PuppetCAURL
+				if tc.newDown {
+					c.Backends[0].URL = "http://127.0.0.1:1"
+				}
+			})
+			e.grant([]string{opCAClean}, tc.granted, []string{"*.example"})
+			code, resp := e.post(t, nodeOp("web1.example", opCAClean)+tc.query)
+			if code != tc.code || resp.Backend != tc.backend {
+				t.Fatalf("%d %+v, want %d backend %q", code, resp, tc.code, tc.backend)
+			}
+			wantMuts := 0
+			if code == http.StatusOK {
+				wantMuts = 1
+			}
+			if n := len(e.new.mutations()) + len(e.old.mutations()); n != wantMuts {
+				t.Fatalf("mutations %d, want %d", n, wantMuts)
+			}
+			if code == http.StatusForbidden {
+				if resp.Detail != "forbidden" || !strings.Contains(e.logs.String(), fmt.Sprintf("reason=%q", errOwnerDenied.Error())) {
+					t.Fatalf("detail %q\n%s", resp.Detail, e.logs.String())
+				}
+			}
+		})
+	}
+}
+
+func TestNodeOpDeactivateReplyMustConfirm(t *testing.T) {
+	frames := `"clojure.core$fn__1.invoke(core.clj:1)"`
+	trace := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat(frames+",", n), ",") + "]" }
+	cases := []struct {
+		name   string
+		status int
+		body   func(e *opsEnv) string
+		detail string
+	}{
+		{"processed with error", http.StatusServiceUnavailable, func(e *opsEnv) string {
+			return `{"uuid":"u3","processed":true,"timed_out":false,"error":"java.sql.SQLException: connect ` + e.new.srv.URL +
+				` refused","stack_trace":` + trace(2000) + `}`
+		}, "command failed: java.sql.SQLException: connect " + redactedBackend + " refused"},
+		{"reply beyond the read limit", http.StatusServiceUnavailable, func(*opsEnv) string {
+			return `{"uuid":"u4","processed":true,"timed_out":false,"error":"boom","stack_trace":` + trace(20000) + `}`
+		}, "unreadable command reply"},
+		{"not json", http.StatusServiceUnavailable, func(*opsEnv) string { return "<html>at clojure.core</html>" }, "unreadable command reply"},
+		{"ok status, not processed", http.StatusOK, func(*opsEnv) string { return `{"uuid":"u5","processed":false,"timed_out":false}` },
+			"command not confirmed as processed"},
+		{"ok status, empty object", http.StatusOK, func(*opsEnv) string { return `{}` }, "command not confirmed as processed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+			e.new.cmdStatus, e.new.cmdBody = tc.status, tc.body(e)
+			code, resp := e.post(t, nodeOp("web1.example", opClean))
+			if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || len(resp.Steps) != 1 ||
+				resp.Steps[0].Status != opResultUpstreamError || resp.Steps[0].UpstreamStatus != tc.status {
+				t.Fatalf("%d %+v", code, resp)
+			}
+			if resp.Steps[0].Detail != tc.detail {
+				t.Fatalf("detail %q, want %q", resp.Steps[0].Detail, tc.detail)
+			}
+			if raw := fmt.Sprintf("%+v", resp); strings.Contains(raw, "clojure") || strings.Contains(raw, "stack_trace") {
+				t.Fatalf("stack trace leaked: %s", raw)
+			}
+			if muts := e.new.mutations(); len(muts) != 1 || muts[0].path != pdbCommandPath {
+				t.Fatalf("mutations %+v", muts)
+			}
+		})
 	}
 }

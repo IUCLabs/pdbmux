@@ -27,6 +27,8 @@ const (
 	caMissingCertsMsg = "The following certs do not exist"
 
 	opDetailLimit = 512
+	// A failed command's reply carries a full Java stack trace.
+	commandReplyLimit = 256 << 10
 )
 
 const (
@@ -80,7 +82,11 @@ func (s *Server) handleNodeOp(w http.ResponseWriter, r *http.Request) {
 	resp := &opResponse{Operation: op, Certname: r.PathValue("certname")}
 	code := s.runNodeOp(r, p, resp)
 	s.auditNodeOp(p, resp, code)
-	s.opCounts.inc(op, resp.Backend, resp.Status)
+	label := resp.Backend
+	if _, ok := s.backendByName(label); !ok {
+		label = ""
+	}
+	s.opCounts.inc(op, label, resp.Status)
 	writeAdminJSON(w, code, resp)
 }
 
@@ -99,20 +105,17 @@ func (s *Server) auditNodeOp(p *principal, resp *opResponse, code int) {
 
 func (s *Server) runNodeOp(r *http.Request, p *principal, resp *opResponse) int {
 	op, certname := resp.Operation, resp.Certname
-	needsCA := op == opCAClean || op == opClean
-	needsNode := op != opCAClean
-
 	explicit := strings.TrimSpace(r.URL.Query().Get("backend"))
 	var candidates []Backend
 	if explicit != "" {
-		b, ok := s.backendByName(explicit)
-		if !ok {
-			return finish(resp, http.StatusBadRequest, opResultBadRequest, 0, "unknown backend")
-		}
-		resp.Backend = b.Name
-		canonical, err := s.authorize(p, op, b.Name, certname)
-		if err != nil {
+		resp.Backend = explicit
+		b, known := s.backendByName(explicit)
+		canonical, err := s.authorize(p, op, explicit, certname)
+		switch {
+		case err != nil && (known || !errors.Is(err, errBackendDenied)):
 			return deny(resp, err)
+		case !known:
+			return deny(resp, errBackendUnknown)
 		}
 		certname, candidates = canonical, []Backend{b}
 	} else {
@@ -127,26 +130,22 @@ func (s *Server) runNodeOp(r *http.Request, p *principal, resp *opResponse) int 
 	// A client hanging up must not abandon a clean between its two steps.
 	ctx := context.WithoutCancel(r.Context())
 
-	b := candidates[0]
-	if needsNode || explicit == "" {
-		owner, code := s.resolveOwner(ctx, candidates, certname)
-		switch {
-		case code == http.StatusBadGateway && explicit != "":
-			return finish(resp, http.StatusBadGateway, opResultUpstreamError, 0, "node lookup failed on backend")
-		case code == http.StatusBadGateway:
-			return finish(resp, http.StatusBadGateway, opResultUpstreamError, 0, "node lookup failed on a backend; pass ?backend=")
-		case code == http.StatusNotFound && explicit != "":
-			return finish(resp, http.StatusNotFound, opResultNotFound, 0, "node not found on backend")
-		case code == http.StatusNotFound && !needsNode:
-			return finish(resp, http.StatusBadRequest, opResultBadRequest, 0, "node not found; pass ?backend=")
-		case code == http.StatusNotFound:
-			return finish(resp, http.StatusNotFound, opResultNotFound, 0, "node not found")
-		}
-		b = owner
-		resp.Backend = b.Name
+	var b Backend
+	var code int
+	if op == opCAClean {
+		b, code = s.caCleanTarget(ctx, p, resp, candidates, explicit != "")
+	} else {
+		b, code = s.nodeTarget(ctx, resp, candidates, explicit != "")
 	}
-	if needsCA && b.PuppetCAURL == "" {
-		return finish(resp, http.StatusBadRequest, opResultBadRequest, 0, "backend has no puppetca_url; pass ?backend=")
+	if code != 0 {
+		return code
+	}
+	if (op == opCAClean || op == opClean) && b.PuppetCAURL == "" {
+		detail := "backend has no puppetca_url"
+		if op == opCAClean && explicit == "" {
+			detail += "; pass ?backend="
+		}
+		return finish(resp, http.StatusBadRequest, opResultBadRequest, 0, detail)
 	}
 
 	switch op {
@@ -159,6 +158,48 @@ func (s *Server) runNodeOp(r *http.Request, p *principal, resp *opResponse) int 
 	default:
 		return s.cleanNode(ctx, b, resp)
 	}
+}
+
+// nodeTarget picks the candidate holding the node; a zero code means go ahead.
+func (s *Server) nodeTarget(ctx context.Context, resp *opResponse, candidates []Backend, explicit bool) (Backend, int) {
+	owner, code := s.resolveOwner(ctx, candidates, resp.Certname)
+	switch {
+	case code == http.StatusBadGateway && explicit:
+		return Backend{}, finish(resp, http.StatusBadGateway, opResultUpstreamError, 0, "node lookup failed on backend")
+	case code == http.StatusBadGateway:
+		return Backend{}, finish(resp, http.StatusBadGateway, opResultUpstreamError, 0, "node lookup failed on a backend; pass ?backend=")
+	case code == http.StatusNotFound && explicit:
+		return Backend{}, finish(resp, http.StatusNotFound, opResultNotFound, 0, "node not found on backend")
+	case code == http.StatusNotFound:
+		return Backend{}, finish(resp, http.StatusNotFound, opResultNotFound, 0, "node not found")
+	}
+	resp.Backend = owner.Name
+	return owner, 0
+}
+
+// caCleanTarget asks every configured backend, granted or not, for the node:
+// backends may share a CA, so the certificate of a node owned outside the
+// token's scope must not be revoked through a backend inside it. A certificate
+// can exist without PuppetDB data, so a node no backend holds is cleaned on
+// the explicit backend.
+func (s *Server) caCleanTarget(ctx context.Context, p *principal, resp *opResponse, candidates []Backend, explicit bool) (Backend, int) {
+	owner, code := s.resolveOwner(ctx, s.cfg.Backends, resp.Certname)
+	switch {
+	case code == http.StatusBadGateway:
+		return Backend{}, finish(resp, http.StatusBadGateway, opResultUpstreamError, 0, "node lookup failed on a backend")
+	case code == http.StatusNotFound && explicit:
+		return candidates[0], 0
+	case code == http.StatusNotFound:
+		return Backend{}, finish(resp, http.StatusBadRequest, opResultBadRequest, 0, "node not found; pass ?backend=")
+	}
+	if _, err := s.authorize(p, resp.Operation, owner.Name, resp.Certname); err != nil {
+		return Backend{}, deny(resp, errOwnerDenied)
+	}
+	if explicit {
+		return candidates[0], 0
+	}
+	resp.Backend = owner.Name
+	return owner, 0
 }
 
 // deny answers every refusal with the same body; which check failed goes to
@@ -292,33 +333,38 @@ func (s *Server) resolveOwner(ctx context.Context, backends []Backend, certname 
 
 // deactivateNode submits "deactivate node" v3 (payload schema nodes.clj:50-52)
 // and waits for openvoxdb to process it (http/command.clj:142-166,266-292), so
-// ok means applied rather than queued.
+// ok means applied rather than queued: the reply must say processed and not
+// timed out. Only uuid, processed, timed_out and error are read from it; a
+// failed command also carries a Java stack_trace, which never reaches detail.
 func (s *Server) deactivateNode(ctx context.Context, b Backend, certname string) opStep {
 	wait := s.commandWait()
 	query := "command=deactivate%20node&version=" + fmt.Sprint(deactivateNodeVersion) +
 		"&certname=" + url.QueryEscape(certname) +
 		"&secondsToWaitForCompletion=" + strconv.FormatFloat(wait.Seconds(), 'f', -1, 64)
 	body := map[string]string{"certname": certname, "producer_timestamp": s.now().UTC().Format(time.RFC3339Nano)}
-	status, out, err := s.upstreamJSON(ctx, b, http.MethodPost, b.URL, pdbCommandPath, query, body)
-	st := s.step(b, opDeactivate, status, out, err)
+	status, out, err := s.upstreamJSON(ctx, b, http.MethodPost, b.URL, pdbCommandPath, query, body, commandReplyLimit)
+	st := s.step(b, opDeactivate, status, nil, err)
 	if err != nil {
 		return st
 	}
 	var ack struct {
-		UUID     string `json:"uuid"`
-		TimedOut bool   `json:"timed_out"`
-		Error    string `json:"error"`
+		UUID      string `json:"uuid"`
+		Processed bool   `json:"processed"`
+		TimedOut  bool   `json:"timed_out"`
+		Error     string `json:"error"`
 	}
-	if json.Unmarshal(out, &ack) != nil {
-		return st
-	}
+	st.Status = opResultUpstreamError
 	switch {
-	case st.Status == opResultOK:
-		st.Detail = strings.TrimSpace("command processed " + ack.UUID)
+	case json.Unmarshal(out, &ack) != nil:
+		st.Detail = "unreadable command reply"
 	case ack.TimedOut:
 		st.Detail = strings.TrimSpace(fmt.Sprintf("deactivation queued %s but not processed within %s; it may still apply", ack.UUID, wait))
 	case ack.Error != "":
 		st.Detail = s.redactDetail("command failed: " + ack.Error)
+	case !ack.Processed || status < 200 || status > 299:
+		st.Detail = "command not confirmed as processed"
+	default:
+		st.Status, st.Detail = opResultOK, strings.TrimSpace("command processed "+ack.UUID)
 	}
 	return st
 }
@@ -330,7 +376,7 @@ func (s *Server) commandWait() time.Duration {
 
 func (s *Server) deleteNode(ctx context.Context, b Backend, certname string) opStep {
 	body := map[string]any{"command": "delete", "version": 1, "payload": map[string]string{"certname": certname}}
-	status, out, err := s.upstreamJSON(ctx, b, http.MethodPost, b.URL, pdbAdminCommandPath, "", body)
+	status, out, err := s.upstreamJSON(ctx, b, http.MethodPost, b.URL, pdbAdminCommandPath, "", body, upstreamBodyLimit)
 	st := s.step(b, opDelete, status, out, err)
 	if st.Status == opResultOK {
 		st.Detail = "deleted"
@@ -342,7 +388,7 @@ func (s *Server) deleteNode(ctx context.Context, b Backend, certname string) opS
 // none, telling the two apart only by the text/plain message.
 func (s *Server) caClean(ctx context.Context, b Backend, certname string) opStep {
 	body := map[string][]string{"certnames": {certname}}
-	status, out, err := s.upstreamJSON(ctx, b, http.MethodPut, b.PuppetCAURL, caCleanPath, "", body)
+	status, out, err := s.upstreamJSON(ctx, b, http.MethodPut, b.PuppetCAURL, caCleanPath, "", body, upstreamBodyLimit)
 	st := s.step(b, opCAClean, status, out, err)
 	if st.Status == opResultOK && strings.HasPrefix(strings.TrimSpace(string(out)), caMissingCertsMsg) {
 		st.Status = opResultNotFound
@@ -377,7 +423,7 @@ func (s *Server) redactDetail(text string) string {
 	return text
 }
 
-func (s *Server) upstreamJSON(ctx context.Context, b Backend, method, base, path, rawQuery string, payload any) (int, []byte, error) {
+func (s *Server) upstreamJSON(ctx context.Context, b Backend, method, base, path, rawQuery string, payload any, limit int64) (int, []byte, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return 0, nil, err
@@ -398,6 +444,6 @@ func (s *Server) upstreamJSON(ctx context.Context, b Backend, method, base, path
 		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	out, err := io.ReadAll(io.LimitReader(resp.Body, upstreamBodyLimit))
+	out, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	return resp.StatusCode, out, err
 }

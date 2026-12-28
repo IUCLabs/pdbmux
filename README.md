@@ -689,33 +689,55 @@ All are `POST` (anything else is 405) with an empty body:
 
 `clean` is its own scope: the token needs `clean`, not `deactivate` and
 `ca-clean`. pdbmux waits for PuppetDB to process the deactivation — up to
-four fifths of `timeout`, so PuppetDB answers before pdbmux gives up — and a
-200 means it was processed. One still queued when the wait ends is
-`upstream_error` ("deactivation queued … but not processed within …; it may
-still apply"), and `clean` then leaves the certificate alone. PuppetDB drops a
-deactivation as stale, still answering success, when it already holds a facts,
-catalog or report record for the node newer than the command's
-`producer_timestamp` (pdbmux's clock), so a node that checks in again stays
-active.
+four fifths of `timeout`, so PuppetDB answers before pdbmux gives up — and
+counts it done only when the reply says `"processed": true` and
+`"timed_out": false`. One still queued when the wait ends is `upstream_error`
+("deactivation queued … but not processed within …; it may still apply"); one
+PuppetDB processed but failed is `upstream_error` with its `error` text
+(`command failed: …`, never the Java `stack_trace`); a reply that cannot be
+read is `upstream_error` ("unreadable command reply"). In every such case
+`clean` leaves the certificate alone. PuppetDB drops a deactivation as stale,
+still answering success, when it already holds a facts, catalog or report
+record for the node newer than the command's `producer_timestamp` (pdbmux's
+clock), so a node that checks in again stays active.
 
 **Backend.** `?backend=<name>` picks one. Otherwise pdbmux asks every backend
 the token is granted for the certname in any node state (deactivated nodes
 included) and uses the one holding it, the newest report winning when several
-do. If any of those backends cannot be asked the request fails with 502 and
-nothing is changed, since the missing answer might name the true owner; pass
-`?backend=` to act regardless. A certname no granted backend holds is 404 for
-`deactivate`, `delete` and `clean` — pdbmux never sends a command that would
-create the node — and 400 for `ca-clean`, which then needs `?backend=`. An explicit backend is also checked for the node before
-`deactivate`, `delete` or `clean`. `ca-clean` and `clean` need the backend's
-`puppetca_url` (400 otherwise, before anything is changed).
+do. `deactivate`, `delete` and `clean` act on that one owner backend only;
+copies of the node on other backends are left as they are and age out under
+those backends' own `node-ttl`. If any of the backends asked cannot be asked
+the request fails with 502 and nothing is changed, since the missing answer
+might name the true owner; pass `?backend=` to act regardless. A certname no
+granted backend holds is 404 for `deactivate`, `delete` and `clean` — pdbmux
+never sends a command that would create the node. An explicit backend is also
+checked for the node before `deactivate`, `delete` or `clean`.
+
+`ca-clean` looks the node up differently, because backends may share a CA
+(`puppetca_url`): it asks **every** configured backend, granted or not, finds
+the owner by the same newest-report rule, and is refused (403, audit reason
+`node owned by a backend not granted`) unless the token is granted that owner,
+whether or not `?backend=` is given. So a token granted only `old` cannot
+revoke the certificate of a node that lives on `new`. With a granted owner it
+runs on `?backend=` if given, else on the owner. A certname no backend holds —
+a certificate can exist without PuppetDB data — is cleaned on `?backend=`, and
+is 400 without it. Any backend that cannot be asked fails the request with 502
+and nothing is changed, `?backend=` or not. This lookup is the one place a
+token's request reaches backends outside its scope, and its answer (403 rather
+than 400/200) shows that some other backend holds the node.
+
+`ca-clean` and `clean` need the backend's `puppetca_url` (400 otherwise,
+before anything is changed).
 
 **Authorization** runs before any lookup: operation, certname and
 protected-certname checks, and the backend grant for `?backend=` or, without
-it, at least one granted backend. Only granted backends are ever asked for the
-node, so a node held only on backends outside the token's scope answers exactly
-as an unknown one, and a token learns nothing about where nodes live beyond its
-own backends. Every refusal is the same 403 with `detail` `forbidden`; which
-check failed is in the audit line.
+it, at least one granted backend. A `?backend=` naming no configured backend
+gets the same 403 as one not granted (audit reason `unknown backend`), so
+backend names cannot be probed. Apart from the `ca-clean` owner lookup above,
+only granted backends are ever asked for the node, so a node held only on
+backends outside the token's scope answers exactly as an unknown one. Every
+refusal is the same 403 with `detail` `forbidden`; which check failed is in
+the audit line.
 
 **Response**, always JSON:
 
@@ -733,7 +755,7 @@ check failed is in the audit line.
 | `ok` | 200 | done; for `clean`, a certificate already absent still counts |
 | `not_found` | 404 | node not on the backend, or (`ca-clean`) no such certificate |
 | `denied` | 403 | outside the token's scope; the audit line says which check |
-| `bad_request` | 400 | unknown `?backend=`, no `puppetca_url`, or backend needed |
+| `bad_request` | 400 | no `puppetca_url`, or `ca-clean` of a node no backend holds without `?backend=` |
 | `upstream_error` | 502 | the backend failed or answered non-2xx; the operation may not have been applied, and `clean` did not touch the certificate |
 | `partial` | 502 | `clean` deactivated the node but the CA clean failed |
 
