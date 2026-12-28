@@ -95,6 +95,8 @@ type Config struct {
 
 	sourcePath      string        // file this config was read from, empty if none was found
 	factsTTLClamped time.Duration // pre-clamp facts_ttl, zero when nothing was clamped
+	// envErr is an env override that must fail closed rather than be ignored.
+	envErr error
 }
 
 // SourcePath returns the config file Load read, or "" when none was loaded.
@@ -202,6 +204,9 @@ func Load(flagPath string) (Config, error) {
 	}
 
 	applyEnv(&cfg, os.Getenv)
+	if cfg.envErr != nil {
+		return cfg, cfg.envErr
+	}
 	cfg.clampFactsTTL()
 	cfg.ProtectedCertnames = normaliseProtected(cfg.ProtectedCertnames)
 	return cfg, nil
@@ -289,7 +294,10 @@ func applyEnv(cfg *Config, getenv func(string) string) {
 		cfg.TokenPepper = v
 	}
 	if v := getenv(envPrefix + "MAX_TOKEN_TTL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			cfg.envErr = fmt.Errorf("%sMAX_TOKEN_TTL: %w", envPrefix, err)
+		} else {
 			cfg.MaxTokenTTL = d
 		}
 	}
@@ -470,10 +478,22 @@ func validateBackendUpstream(b Backend) error {
 }
 
 func (c Config) validateAuth() error {
+	if c.envErr != nil {
+		return c.envErr
+	}
 	for _, p := range normaliseProtected(c.ProtectedCertnames) {
 		if !validCertnamePattern(p) {
 			return fmt.Errorf("protected_certnames: invalid glob %q", p)
 		}
+	}
+	if strings.TrimSpace(c.AdminToken) != c.AdminToken {
+		return fmt.Errorf("admin_token must not have leading or trailing whitespace")
+	}
+	if strings.TrimSpace(c.TokenPepper) != c.TokenPepper {
+		return fmt.Errorf("token_pepper must not have leading or trailing whitespace")
+	}
+	if c.MaxTokenTTL < time.Second {
+		return fmt.Errorf("max_token_ttl must be at least 1s")
 	}
 	if c.AdminToken != "" && len(c.AdminToken) < minSecretBytes {
 		return fmt.Errorf("admin_token must be at least %d bytes", minSecretBytes)
@@ -489,9 +509,6 @@ func (c Config) validateAuth() error {
 	}
 	if c.TokenPepper == "" {
 		return fmt.Errorf("token_pepper must be set when database_url is set")
-	}
-	if c.MaxTokenTTL <= 0 {
-		return fmt.Errorf("max_token_ttl must be positive")
 	}
 	return nil
 }

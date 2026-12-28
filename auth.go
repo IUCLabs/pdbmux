@@ -32,6 +32,8 @@ const (
 
 	maxConcurrentTouches = 4
 	touchInterval        = time.Minute
+	// maxTrackedTouches is the lastTouch size past which stale entries are swept.
+	maxTrackedTouches = 4096
 )
 
 // tokenLength is the exact length of every token generateToken mints.
@@ -69,8 +71,12 @@ type principal struct {
 	ExpiresAt        time.Time
 }
 
+// forbiddenMessage is the only detail a scope denial gets, so a caller cannot
+// tell a protected certname from one outside its scope.
+const forbiddenMessage = "forbidden"
+
 var (
-	errForbidden          = errors.New("forbidden")
+	errForbidden          = errors.New(forbiddenMessage)
 	errOperationDenied    = fmt.Errorf("%w: operation not granted", errForbidden)
 	errBackendDenied      = fmt.Errorf("%w: backend not granted", errForbidden)
 	errCertnameDenied     = fmt.Errorf("%w: certname not granted", errForbidden)
@@ -109,7 +115,9 @@ func matchAny(patterns []string, name string) bool {
 
 // authorize decides whether p may run op against certname on backend and
 // returns the canonical certname to act on. A certname not already in
-// canonical form is rejected, never rewritten. Every error wraps errForbidden.
+// canonical form is rejected, never rewritten. Every error wraps errForbidden;
+// the protected check runs last so it only fires for a name the token's scope
+// would otherwise reach, and deny gives every denial the same body.
 func (s *Server) authorize(p *principal, op, backend, certname string) (string, error) {
 	if p == nil {
 		return "", errForbidden
@@ -120,9 +128,6 @@ func (s *Server) authorize(p *principal, op, backend, certname string) (string, 
 	if !validCertname(certname) {
 		return "", errCertnameInvalid
 	}
-	if matchAny(s.cfg.ProtectedCertnames, certname) {
-		return "", errCertnameProtected
-	}
 	if !slices.Contains(p.Operations, op) {
 		return "", errOperationDenied
 	}
@@ -131,6 +136,9 @@ func (s *Server) authorize(p *principal, op, backend, certname string) (string, 
 	}
 	if !matchAny(p.CertnamePatterns, certname) {
 		return "", errCertnameDenied
+	}
+	if matchAny(s.cfg.ProtectedCertnames, certname) {
+		return "", errCertnameProtected
 	}
 	return certname, nil
 }
@@ -193,25 +201,64 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 	})
 }
 
-// touchToken records last_used_at off the request path. At most
-// maxConcurrentTouches run at once; a touch arriving while all are busy is
-// dropped, since the store only moves last_used_at once per touchInterval anyway.
+// touchToken records last_used_at off the request path. A token touched
+// within touchInterval is skipped before any goroutine starts; otherwise at
+// most maxConcurrentTouches run at once and a touch arriving while all are
+// busy is dropped.
 func (s *Server) touchToken(id string) {
 	at := s.now()
-	select {
-	case s.touchSlots <- struct{}{}:
-	default:
+	if !s.claimTouch(id, at) {
 		return
 	}
+	s.touchWG.Add(1)
 	go func() {
+		defer s.touchWG.Done()
 		defer func() { <-s.touchSlots }()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := s.tokens.TouchToken(ctx, id, at); err != nil {
 			s.log.Printf("auth: touch token %s: %v", id, err)
+			s.forgetTouch(id, at)
 		}
 	}()
 }
+
+// claimTouch takes a touch slot and records at as id's last touch, or reports
+// false when id was touched within touchInterval or every slot is busy.
+func (s *Server) claimTouch(id string, at time.Time) bool {
+	s.touchMu.Lock()
+	defer s.touchMu.Unlock()
+	if last, ok := s.lastTouch[id]; ok && at.Sub(last) < touchInterval {
+		return false
+	}
+	select {
+	case s.touchSlots <- struct{}{}:
+	default:
+		return false
+	}
+	if len(s.lastTouch) >= maxTrackedTouches {
+		for k, v := range s.lastTouch {
+			if at.Sub(v) >= touchInterval {
+				delete(s.lastTouch, k)
+			}
+		}
+	}
+	s.lastTouch[id] = at
+	return true
+}
+
+// forgetTouch clears a failed touch so the next request retries it.
+func (s *Server) forgetTouch(id string, at time.Time) {
+	s.touchMu.Lock()
+	defer s.touchMu.Unlock()
+	if last, ok := s.lastTouch[id]; ok && last.Equal(at) {
+		delete(s.lastTouch, id)
+	}
+}
+
+// waitTouches blocks until every in-flight touch has finished, so the store
+// can be closed under none of them.
+func (s *Server) waitTouches() { s.touchWG.Wait() }
 
 func (s *Server) authDenied(w http.ResponseWriter, result string) {
 	s.authCounts.inc(result)
@@ -220,7 +267,8 @@ func (s *Server) authDenied(w http.ResponseWriter, result string) {
 }
 
 // adminAuth gates /api/admin/*: 404 unless both the token store and an admin
-// token are configured, then a constant-time bearer comparison.
+// token are configured, then a constant-time comparison of SHA-256 digests so
+// the presented token's length is not leaked either.
 func (s *Server) adminAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authEnabled() || s.cfg.AdminToken == "" {
@@ -235,7 +283,8 @@ func (s *Server) adminAuth(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(presented), []byte(s.cfg.AdminToken)) != 1 {
+		got, want := sha256.Sum256([]byte(presented)), sha256.Sum256([]byte(s.cfg.AdminToken))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 			s.adminAuthCounts.inc(authInvalid)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return

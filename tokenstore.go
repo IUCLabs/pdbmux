@@ -15,7 +15,11 @@ import (
 	"pdbmux/migrations"
 )
 
-const migrationLockName = "pdbmux-migrations"
+const (
+	migrationLockName = "pdbmux-migrations"
+	// maxListTokens caps one admin list answer.
+	maxListTokens = 1000
+)
 
 var errTokenNotFound = errors.New("token not found")
 
@@ -37,9 +41,13 @@ type tokenRecord struct {
 type tokenStore interface {
 	CreateToken(ctx context.Context, t tokenRecord) error
 	FindTokenByHash(ctx context.Context, hash string) (tokenRecord, error)
-	ListTokens(ctx context.Context, subjectPrefix string) ([]tokenRecord, error)
-	// RevokeToken is idempotent: a missing or already revoked id is not an error.
-	RevokeToken(ctx context.Context, id string, at time.Time) error
+	// ListTokens returns at most maxListTokens records whose subject starts
+	// with subjectPrefix, newest first. A non-zero activeAt keeps only tokens
+	// neither revoked nor expired at that instant.
+	ListTokens(ctx context.Context, subjectPrefix string, activeAt time.Time) ([]tokenRecord, error)
+	// RevokeToken is idempotent: a missing or already revoked id is not an
+	// error, and changed reports whether this call revoked it.
+	RevokeToken(ctx context.Context, id string, at time.Time) (changed bool, err error)
 	// TouchToken sets last_used_at to at unless it already lies within
 	// touchInterval of at, so a busy token is not rewritten on every request.
 	TouchToken(ctx context.Context, id string, at time.Time) error
@@ -77,8 +85,15 @@ func (p *pgTokenStore) FindTokenByHash(ctx context.Context, hash string) (tokenR
 	return scanToken(p.pool.QueryRow(ctx, `SELECT `+tokenColumns+` FROM tokens WHERE token_hash = $1`, hash))
 }
 
-func (p *pgTokenStore) ListTokens(ctx context.Context, subjectPrefix string) ([]tokenRecord, error) {
-	rows, err := p.pool.Query(ctx, `SELECT `+tokenColumns+` FROM tokens WHERE subject LIKE $1 ORDER BY created_at DESC`, likeEscape(subjectPrefix)+"%")
+func (p *pgTokenStore) ListTokens(ctx context.Context, subjectPrefix string, activeAt time.Time) ([]tokenRecord, error) {
+	const q = `SELECT ` + tokenColumns + ` FROM tokens WHERE subject LIKE $1
+	           AND ($2::timestamptz IS NULL OR (revoked_at IS NULL AND expires_at > $2))
+	           ORDER BY created_at DESC LIMIT $3`
+	var active *time.Time
+	if !activeAt.IsZero() {
+		active = &activeAt
+	}
+	rows, err := p.pool.Query(ctx, q, likeEscape(subjectPrefix)+"%", active, maxListTokens)
 	if err != nil {
 		return nil, fmt.Errorf("list tokens: %w", err)
 	}
@@ -94,11 +109,12 @@ func (p *pgTokenStore) ListTokens(ctx context.Context, subjectPrefix string) ([]
 	return out, rows.Err()
 }
 
-func (p *pgTokenStore) RevokeToken(ctx context.Context, id string, at time.Time) error {
-	if _, err := p.pool.Exec(ctx, `UPDATE tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, id, at); err != nil {
-		return fmt.Errorf("revoke token: %w", err)
+func (p *pgTokenStore) RevokeToken(ctx context.Context, id string, at time.Time) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `UPDATE tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL`, id, at)
+	if err != nil {
+		return false, fmt.Errorf("revoke token: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
 func (p *pgTokenStore) TouchToken(ctx context.Context, id string, at time.Time) error {

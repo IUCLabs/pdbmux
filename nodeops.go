@@ -206,7 +206,7 @@ func (s *Server) caCleanTarget(ctx context.Context, p *principal, resp *opRespon
 // the audit line only.
 func deny(resp *opResponse, err error) int {
 	resp.reason = err.Error()
-	return finish(resp, http.StatusForbidden, opResultDenied, 0, errForbidden.Error())
+	return finish(resp, http.StatusForbidden, opResultDenied, 0, forbiddenMessage)
 }
 
 // cleanNode deactivates then revokes; a certificate already gone is the end

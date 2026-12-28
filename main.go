@@ -132,6 +132,7 @@ func runServer(cfg Config) error {
 			return err
 		}
 		defer store.Close()
+		defer srv.waitTouches()
 		srv.tokens = store
 		purgeCtx, stopPurge := context.WithCancel(context.Background())
 		defer stopPurge()
