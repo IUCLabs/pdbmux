@@ -72,6 +72,14 @@ type Server struct {
 	// against the same timestamps the cache stamps entries with.
 	now func() time.Time
 
+	// tokens is nil when authenticated operations are disabled.
+	tokens          tokenStore
+	authCounts      *resultCounters
+	adminAuthCounts *resultCounters
+	// touchSlots bounds the in-flight last_used_at updates; a touch that finds
+	// every slot busy is dropped.
+	touchSlots chan struct{}
+
 	// freshness cache (freshness merge only).
 	mu        sync.Mutex
 	freshData freshness
@@ -80,12 +88,19 @@ type Server struct {
 
 func NewServer(cfg Config, logger *log.Logger) *Server {
 	cfg.clampFactsTTL()
+	cfg.ProtectedCertnames = normaliseProtected(cfg.ProtectedCertnames)
+	if cfg.MaxTokenTTL <= 0 {
+		cfg.MaxTokenTTL = defaultMaxTokenTTL
+	}
 	s := &Server{
-		cfg:    cfg,
-		client: &http.Client{Timeout: cfg.Timeout},
-		log:    logger,
-		now:    time.Now,
-		hosts:  map[string]string{},
+		cfg:             cfg,
+		client:          &http.Client{Timeout: cfg.Timeout},
+		log:             logger,
+		now:             time.Now,
+		hosts:           map[string]string{},
+		authCounts:      newResultCounters(authResults),
+		adminAuthCounts: newResultCounters(adminAuthResults),
+		touchSlots:      make(chan struct{}, maxConcurrentTouches),
 	}
 	for _, b := range cfg.Backends {
 		s.hosts[b.Name] = backendHost(b.URL)
@@ -131,6 +146,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(metaVersionPath, s.handleMetaVersion)
 	mux.HandleFunc(metaServerTimePath, s.handleMetaServerTime)
 	mux.HandleFunc(metricsPrefix, s.handleMetrics)
+	mux.HandleFunc("GET "+selfMetricsPath, s.handleSelfMetrics)
+	mux.Handle("POST /api/admin/tokens", s.adminAuth(http.HandlerFunc(s.handleAdminMint)))
+	mux.Handle("GET /api/admin/tokens", s.adminAuth(http.HandlerFunc(s.handleAdminList)))
+	mux.Handle("DELETE /api/admin/tokens/{id}", s.adminAuth(http.HandlerFunc(s.handleAdminRevoke)))
+	// Catch-alls so an unmatched method or path under the admin prefix is a 404
+	// (or 401) from adminAuth rather than a 405 that reveals the routes.
+	mux.Handle(adminPrefix, s.adminAuth(http.NotFoundHandler()))
+	mux.Handle(strings.TrimSuffix(adminPrefix, "/"), s.adminAuth(http.NotFoundHandler()))
+	mux.Handle(apiV1Prefix, s.requireToken(http.NotFoundHandler()))
 	return mux
 }
 

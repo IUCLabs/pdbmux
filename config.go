@@ -36,6 +36,10 @@ const (
 	defaultFactsTTL  = 30 * time.Second
 	defaultCacheSize = int64(64 << 20)
 
+	defaultMaxTokenTTL = 24 * time.Hour
+	// minSecretBytes is the floor for admin_token and token_pepper.
+	minSecretBytes = 32
+
 	// PuppetDB serves its trapperkeeper status service here, unauthenticated.
 	defaultHealthProbePath      = "/status/v1/services"
 	defaultHealthProbeInterval  = 10 * time.Second
@@ -73,6 +77,13 @@ type Config struct {
 	HealthProbeFailures  int           `yaml:"health_probe_failures"`
 	HealthProbeSuccesses int           `yaml:"health_probe_successes"`
 
+	DatabaseURL        string   `yaml:"database_url,omitempty"` // empty disables authenticated operations
+	AdminToken         string   `yaml:"admin_token,omitempty"`  // empty disables the admin API
+	TokenPepper        string   `yaml:"token_pepper,omitempty"`
+	ProtectedCertnames []string `yaml:"protected_certnames,omitempty"`
+	// MaxTokenTTL caps the ttl_seconds a mint request may ask for.
+	MaxTokenTTL time.Duration `yaml:"max_token_ttl"`
+
 	sourcePath      string        // file this config was read from, empty if none was found
 	factsTTLClamped time.Duration // pre-clamp facts_ttl, zero when nothing was clamped
 }
@@ -102,6 +113,8 @@ func DefaultConfig() Config {
 		HealthProbeTimeout:   defaultHealthProbeTimeout,
 		HealthProbeFailures:  defaultHealthProbeFailures,
 		HealthProbeSuccesses: defaultHealthProbeSuccesses,
+
+		MaxTokenTTL: defaultMaxTokenTTL,
 	}
 }
 
@@ -181,6 +194,7 @@ func Load(flagPath string) (Config, error) {
 
 	applyEnv(&cfg, os.Getenv)
 	cfg.clampFactsTTL()
+	cfg.ProtectedCertnames = normaliseProtected(cfg.ProtectedCertnames)
 	return cfg, nil
 }
 
@@ -256,6 +270,23 @@ func applyEnv(cfg *Config, getenv func(string) string) {
 			cfg.HealthProbeSuccesses = n
 		}
 	}
+	if v := getenv(envPrefix + "DATABASE_URL"); v != "" {
+		cfg.DatabaseURL = v
+	}
+	if v := getenv(envPrefix + "ADMIN_TOKEN"); v != "" {
+		cfg.AdminToken = v
+	}
+	if v := getenv(envPrefix + "TOKEN_PEPPER"); v != "" {
+		cfg.TokenPepper = v
+	}
+	if v := getenv(envPrefix + "MAX_TOKEN_TTL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.MaxTokenTTL = d
+		}
+	}
+	if v := getenv(envPrefix + "PROTECTED_CERTNAMES"); v != "" {
+		cfg.ProtectedCertnames = splitList(v)
+	}
 	if v := getenv(envPrefix + "BACKENDS"); v != "" {
 		if bs := parseBackends(v); len(bs) > 0 {
 			cfg.Backends = bs
@@ -277,6 +308,16 @@ func parseBackends(s string) []Backend {
 			continue
 		}
 		out = append(out, Backend{Name: name, URL: url})
+	}
+	return out
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
 	}
 	return out
 }
@@ -363,8 +404,50 @@ func (c Config) Validate() error {
 			return fmt.Errorf("health_probe_successes must be at least 1")
 		}
 	}
+	return c.validateAuth()
+}
+
+func (c Config) validateAuth() error {
+	for _, p := range normaliseProtected(c.ProtectedCertnames) {
+		if !validCertnamePattern(p) {
+			return fmt.Errorf("protected_certnames: invalid glob %q", p)
+		}
+	}
+	if c.AdminToken != "" && len(c.AdminToken) < minSecretBytes {
+		return fmt.Errorf("admin_token must be at least %d bytes", minSecretBytes)
+	}
+	if c.TokenPepper != "" && len(c.TokenPepper) < minSecretBytes {
+		return fmt.Errorf("token_pepper must be at least %d bytes", minSecretBytes)
+	}
+	if c.DatabaseURL == "" {
+		if c.AdminToken != "" {
+			return fmt.Errorf("admin_token requires database_url")
+		}
+		return nil
+	}
+	if c.TokenPepper == "" {
+		return fmt.Errorf("token_pepper must be set when database_url is set")
+	}
+	if c.MaxTokenTTL <= 0 {
+		return fmt.Errorf("max_token_ttl must be positive")
+	}
 	return nil
 }
+
+// normaliseProtected trims and lowercases the protected globs, dropping blanks,
+// so they compare against the lowercase certnames authorize accepts.
+func normaliseProtected(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// authEnabled reports whether the token store, admin API and bearer routes are on.
+func (c Config) authEnabled() bool { return c.DatabaseURL != "" }
 
 // cacheEnabled reports whether the merged /nodes cache should be built: both a
 // TTL and a byte budget are required.
@@ -387,11 +470,14 @@ func writeDefaultConfig(path string) error {
 		"#   PDBMUX_SOURCE_FACT, PDBMUX_SOURCE_FACT_ENABLED,\n" +
 		"#   PDBMUX_HEALTH_PROBE_ENABLED, PDBMUX_HEALTH_PROBE_PATH,\n" +
 		"#   PDBMUX_HEALTH_PROBE_INTERVAL, PDBMUX_HEALTH_PROBE_TIMEOUT,\n" +
-		"#   PDBMUX_HEALTH_PROBE_FAILURES, PDBMUX_HEALTH_PROBE_SUCCESSES.\n" +
+		"#   PDBMUX_HEALTH_PROBE_FAILURES, PDBMUX_HEALTH_PROBE_SUCCESSES,\n" +
+		"#   PDBMUX_DATABASE_URL, PDBMUX_ADMIN_TOKEN, PDBMUX_TOKEN_PEPPER,\n" +
+		"#   PDBMUX_PROTECTED_CERTNAMES (glob,glob), PDBMUX_MAX_TOKEN_TTL.\n" +
 		"# facts_ttl caches merged /nodes in memory; it is capped at 30s (a larger\n" +
 		"# value is clamped) and 0 disables the cache. Fact answers are never cached.\n" +
 		"# health_probe_* polls each backend's status endpoint so queries skip a\n" +
-		"# backend that is down; when every backend is down all are queried anyway.\n\n")
+		"# backend that is down; when every backend is down all are queried anyway.\n" +
+		"# database_url enables authenticated operations (token store, admin API).\n\n")
 	if err := os.WriteFile(path, append(header, data...), 0o644); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
