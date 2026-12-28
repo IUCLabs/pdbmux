@@ -55,7 +55,7 @@ func (s *Server) rawBackend(ctx context.Context, b Backend, path, rawQuery strin
 	if err != nil {
 		return rawResult{name: b.Name, err: err}
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.clientFor(b.Name).Do(req)
 	if err != nil {
 		return rawResult{name: b.Name, err: err}
 	}

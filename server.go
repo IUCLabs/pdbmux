@@ -55,9 +55,11 @@ const jsonContentType = "application/json;charset=utf-8"
 type Server struct {
 	cfg Config
 	// hosts maps backend name to the hostname the source fact reports.
-	hosts  map[string]string
-	client *http.Client
-	log    *log.Logger
+	hosts map[string]string
+	// transports carry each backend's TLS settings; a missing entry is the
+	// default transport.
+	transports map[string]http.RoundTripper
+	log        *log.Logger
 
 	// nodeCache is nil when caching is disabled; cacheFor hands out a noop then.
 	nodeCache Cache
@@ -76,6 +78,7 @@ type Server struct {
 	tokens          tokenStore
 	authCounts      *resultCounters
 	adminAuthCounts *resultCounters
+	opCounts        opCounters
 	// touchSlots bounds the in-flight last_used_at updates; a touch that finds
 	// every slot busy is dropped.
 	touchSlots chan struct{}
@@ -94,7 +97,7 @@ func NewServer(cfg Config, logger *log.Logger) *Server {
 	}
 	s := &Server{
 		cfg:             cfg,
-		client:          &http.Client{Timeout: cfg.Timeout},
+		transports:      newBackendTransports(cfg.Backends, logger),
 		log:             logger,
 		now:             time.Now,
 		hosts:           map[string]string{},
@@ -118,6 +121,10 @@ func (s *Server) StartProbes(ctx context.Context) { s.health.Start(ctx) }
 
 // StopProbes stops the probing goroutines and waits for them to exit.
 func (s *Server) StopProbes() { s.health.Stop() }
+
+func (s *Server) clientFor(backend string) *http.Client {
+	return &http.Client{Timeout: s.cfg.Timeout, Transport: s.transports[backend]}
+}
 
 // cacheFor picks the cache backing a request. Only the merged /nodes record set
 // is cached: its report columns move once per node run, while fact answers must
@@ -155,6 +162,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(adminPrefix, s.adminAuth(http.NotFoundHandler()))
 	mux.Handle(strings.TrimSuffix(adminPrefix, "/"), s.adminAuth(http.NotFoundHandler()))
 	mux.Handle(apiV1Prefix, s.requireToken(http.NotFoundHandler()))
+	mux.Handle(nodeOpsPattern, s.nodeOpsHandler())
 	return mux
 }
 
@@ -960,7 +968,7 @@ func (s *Server) queryBackend(ctx context.Context, b Backend, path string, param
 	if len(params) > 0 {
 		req.URL.RawQuery = params.Encode()
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.clientFor(b.Name).Do(req)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -970,7 +978,7 @@ func (s *Server) queryBackend(ctx context.Context, b Backend, path string, param
 		return nil, -1, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, -1, newUpstreamError(resp.StatusCode, resp.Header.Get("Content-Type"), body)
+		return nil, -1, backendUpstreamError(b, resp.StatusCode, resp.Header.Get("Content-Type"), body)
 	}
 	total := -1
 	if n, err := strconv.Atoi(resp.Header.Get(recordsHeader)); err == nil && n >= 0 {
@@ -1006,7 +1014,11 @@ func (s *Server) proxyOrdered(w http.ResponseWriter, r *http.Request, backends [
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		replies = append(replies, newUpstreamError(resp.StatusCode, resp.Header.Get("Content-Type"), body))
+		ue := backendUpstreamError(b, resp.StatusCode, resp.Header.Get("Content-Type"), body)
+		if ue.backendAuth {
+			s.log.Printf("warning: backend %q pass-through failed for %s: %v", b.Name, r.URL.Path, ue)
+		}
+		replies = append(replies, ue)
 	}
 	s.writeUpstreamError(w, order.outcome(replies))
 }
@@ -1020,7 +1032,7 @@ func (s *Server) passThrough(r *http.Request, b Backend) (*http.Response, error)
 	if err != nil {
 		return nil, err
 	}
-	return s.client.Do(req)
+	return s.clientFor(b.Name).Do(req)
 }
 
 func setContentType(w http.ResponseWriter, contentType string) {
