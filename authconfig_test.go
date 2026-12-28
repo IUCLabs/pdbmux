@@ -33,6 +33,31 @@ func TestApplyEnv_Auth(t *testing.T) {
 	}
 }
 
+func TestMaxTokenTTLEnvFailsClosed(t *testing.T) {
+	cfg := testConfigValid()
+	applyEnv(&cfg, func(k string) string {
+		if k == envPrefix+"MAX_TOKEN_TTL" {
+			return "forever"
+		}
+		return ""
+	})
+	if cfg.MaxTokenTTL != defaultMaxTokenTTL {
+		t.Fatalf("max_token_ttl changed to %s", cfg.MaxTokenTTL)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "MAX_TOKEN_TTL") {
+		t.Fatalf("Validate = %v, want MAX_TOKEN_TTL error", err)
+	}
+
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	clearEnv(t)
+	t.Setenv(envPrefix+"BACKENDS", "a=http://localhost:18080")
+	t.Setenv(envPrefix+"MAX_TOKEN_TTL", "forever")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "MAX_TOKEN_TTL") {
+		t.Fatalf("Load = %v, want MAX_TOKEN_TTL error", err)
+	}
+}
+
 func TestDefaultMaxTokenTTL(t *testing.T) {
 	if got := DefaultConfig().MaxTokenTTL; got != 24*time.Hour {
 		t.Fatalf("default max_token_ttl = %s, want 24h", got)
@@ -101,6 +126,18 @@ func TestValidate_Auth(t *testing.T) {
 		{"short admin token", func(c *Config) { c.DatabaseURL, c.TokenPepper, c.AdminToken = "postgres://x", secret32, "a" }, "admin_token must be at least 32 bytes"},
 		{"zero max ttl", func(c *Config) { c.DatabaseURL, c.TokenPepper, c.MaxTokenTTL = "postgres://x", secret32, 0 }, "max_token_ttl"},
 		{"negative max ttl", func(c *Config) { c.DatabaseURL, c.TokenPepper, c.MaxTokenTTL = "postgres://x", secret32, -time.Hour }, "max_token_ttl"},
+		{"sub-second max ttl", func(c *Config) {
+			c.DatabaseURL, c.TokenPepper, c.MaxTokenTTL = "postgres://x", secret32, 999*time.Millisecond
+		}, "max_token_ttl must be at least 1s"},
+		{"sub-second max ttl without database", func(c *Config) { c.MaxTokenTTL = time.Millisecond }, "max_token_ttl must be at least 1s"},
+		{"one second max ttl", func(c *Config) { c.DatabaseURL, c.TokenPepper, c.MaxTokenTTL = "postgres://x", secret32, time.Second }, ""},
+		{"admin token leading space", func(c *Config) { c.DatabaseURL, c.TokenPepper, c.AdminToken = "postgres://x", secret32, " "+secret32 }, "admin_token must not have leading or trailing whitespace"},
+		{"admin token trailing newline", func(c *Config) { c.DatabaseURL, c.TokenPepper, c.AdminToken = "postgres://x", secret32, secret32+"\n" }, "admin_token must not have leading or trailing whitespace"},
+		{"pepper trailing space", func(c *Config) { c.DatabaseURL, c.TokenPepper = "postgres://x", secret32+" " }, "token_pepper must not have leading or trailing whitespace"},
+		{"pepper leading tab", func(c *Config) { c.DatabaseURL, c.TokenPepper = "postgres://x", "\t"+secret32 }, "token_pepper must not have leading or trailing whitespace"},
+		{"secrets with inner space", func(c *Config) {
+			c.DatabaseURL, c.TokenPepper, c.AdminToken = "postgres://x", secret32[:16]+" "+secret32[16:], secret32[:16]+" "+secret32[16:]
+		}, ""},
 		{"uppercase protected glob", func(c *Config) { c.ProtectedCertnames = []string{"Puppet*.Example"} }, ""},
 		{"bad protected glob", func(c *Config) { c.ProtectedCertnames = []string{"[x"} }, "protected_certnames"},
 	}

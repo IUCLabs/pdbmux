@@ -82,6 +82,9 @@ type Server struct {
 	// touchSlots bounds the in-flight last_used_at updates; a touch that finds
 	// every slot busy is dropped.
 	touchSlots chan struct{}
+	touchWG    sync.WaitGroup
+	touchMu    sync.Mutex
+	lastTouch  map[string]time.Time
 
 	// freshness cache (freshness merge only).
 	mu        sync.Mutex
@@ -92,7 +95,7 @@ type Server struct {
 func NewServer(cfg Config, logger *log.Logger) *Server {
 	cfg.clampFactsTTL()
 	cfg.ProtectedCertnames = normaliseProtected(cfg.ProtectedCertnames)
-	if cfg.MaxTokenTTL <= 0 {
+	if cfg.MaxTokenTTL < time.Second {
 		cfg.MaxTokenTTL = defaultMaxTokenTTL
 	}
 	s := &Server{
@@ -104,6 +107,7 @@ func NewServer(cfg Config, logger *log.Logger) *Server {
 		authCounts:      newResultCounters(authResults),
 		adminAuthCounts: newResultCounters(adminAuthResults),
 		touchSlots:      make(chan struct{}, maxConcurrentTouches),
+		lastTouch:       map[string]time.Time{},
 	}
 	for _, b := range cfg.Backends {
 		s.hosts[b.Name] = backendHost(b.URL)

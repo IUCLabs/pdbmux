@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -19,10 +24,6 @@ const (
 	maxLabelLength   = 256
 	maxSubjectLength = 256
 )
-
-// cleanProbeNames are certnames no clean-capable pattern may match: a pattern
-// that does is wide enough to sweep up unrelated hosts.
-var cleanProbeNames = []string{"a", "zz.invalid", "x.y.z.example"}
 
 type adminMintRequest struct {
 	Subject          string   `json:"subject"`
@@ -37,8 +38,8 @@ type adminMintRequest struct {
 // the first problem as a client-facing error.
 func (s *Server) validateMint(req adminMintRequest) (tokenRecord, time.Duration, error) {
 	subject := strings.TrimSpace(req.Subject)
-	if len(subject) > maxSubjectLength || hasControl(subject) {
-		return tokenRecord{}, 0, fmt.Errorf("subject must be at most %d bytes with no control characters", maxSubjectLength)
+	if len(subject) > maxSubjectLength || !cleanText(subject) {
+		return tokenRecord{}, 0, fmt.Errorf("subject must be at most %d bytes of valid UTF-8 with no control characters", maxSubjectLength)
 	}
 	if !strings.HasPrefix(subject, subjectPrefix) || strings.TrimSpace(strings.TrimPrefix(subject, subjectPrefix)) == "" {
 		return tokenRecord{}, 0, fmt.Errorf("subject must start with %q", subjectPrefix)
@@ -64,8 +65,8 @@ func (s *Server) validateMint(req adminMintRequest) (tokenRecord, time.Duration,
 		return tokenRecord{}, 0, fmt.Errorf("ttl_seconds must be between 1 and %d", maxSeconds)
 	}
 	label := strings.TrimSpace(req.Label)
-	if len(label) > maxLabelLength || hasControl(label) {
-		return tokenRecord{}, 0, fmt.Errorf("label must be at most %d bytes with no control characters", maxLabelLength)
+	if len(label) > maxLabelLength || !cleanText(label) {
+		return tokenRecord{}, 0, fmt.Errorf("label must be at most %d bytes of valid UTF-8 with no control characters", maxLabelLength)
 	}
 	return tokenRecord{
 		Subject:          subject,
@@ -101,8 +102,12 @@ func lowerAll(in []string) []string {
 	return out
 }
 
+// certnamePatternRE is the alphabet a certname glob may use: certname
+// characters plus the path.Match metacharacters.
+var certnamePatternRE = regexp.MustCompile(`^[a-z0-9._*?\[\]\\!^-]+$`)
+
 func validCertnamePattern(p string) bool {
-	if strings.Contains(p, "/") {
+	if !certnamePatternRE.MatchString(p) {
 		return false
 	}
 	_, err := path.Match(p, "")
@@ -111,8 +116,9 @@ func validCertnamePattern(p string) bool {
 
 // cleanSafePattern reports whether p is narrow enough to carry ca-clean or
 // clean: either a literal certname, or a glob whose text after the last
-// metacharacter is a literal domain of at least two labels (".example.com"),
-// and which matches none of cleanProbeNames.
+// metacharacter is a literal domain of at least two labels (".example.com").
+// "*.<domain>" is accepted by design; how wide a scope a caller may request is
+// the Vault role's responsibility.
 func cleanSafePattern(p string) bool {
 	last := strings.LastIndexAny(p, `*?[]\`)
 	if last < 0 {
@@ -131,11 +137,12 @@ func cleanSafePattern(p string) bool {
 			return false
 		}
 	}
-	return !slices.ContainsFunc(cleanProbeNames, func(n string) bool { return matchAny([]string{p}, n) })
+	return true
 }
 
-func hasControl(s string) bool {
-	return strings.ContainsFunc(s, unicode.IsControl)
+// cleanText reports whether s is valid UTF-8 free of control characters.
+func cleanText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, unicode.IsControl)
 }
 
 func (s *Server) isBackend(name string) bool {
@@ -145,10 +152,24 @@ func (s *Server) isBackend(name string) bool {
 
 func (s *Server) handleAdminMint(w http.ResponseWriter, r *http.Request) {
 	var req adminMintRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	// encoding/json would quietly turn invalid UTF-8 into U+FFFD.
+	if !utf8.Valid(raw) {
+		http.Error(w, "bad request: body is not valid UTF-8", http.StatusBadRequest)
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		http.Error(w, "bad request: trailing data after the JSON object", http.StatusBadRequest)
 		return
 	}
 	rec, ttl, err := s.validateMint(req)
@@ -161,11 +182,11 @@ func (s *Server) handleAdminMint(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	now := s.now().UTC().Truncate(time.Second)
+	now := s.now().UTC()
 	rec.ID = uuid.NewString()
 	rec.TokenHash = hashToken(plaintext, s.cfg.TokenPepper)
-	rec.CreatedAt = now
-	rec.ExpiresAt = now.Add(ttl)
+	rec.CreatedAt = now.Truncate(time.Second)
+	rec.ExpiresAt = ceilSecond(now.Add(ttl))
 	if err := s.tokens.CreateToken(r.Context(), rec); err != nil {
 		s.log.Printf("admin: create token: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -181,11 +202,23 @@ func (s *Server) handleAdminMint(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminList(w http.ResponseWriter, r *http.Request) {
-	prefix := strings.TrimSpace(r.URL.Query().Get("subject"))
+	query := r.URL.Query()
+	prefix := strings.TrimSpace(query.Get("subject"))
 	if prefix == "" {
 		prefix = subjectPrefix
 	}
-	recs, err := s.tokens.ListTokens(r.Context(), prefix)
+	var activeAt time.Time
+	if v := query.Get("active"); v != "" {
+		active, err := strconv.ParseBool(v)
+		if err != nil {
+			http.Error(w, "active must be a boolean", http.StatusBadRequest)
+			return
+		}
+		if active {
+			activeAt = s.now().UTC()
+		}
+	}
+	recs, err := s.tokens.ListTokens(r.Context(), prefix, activeAt)
 	if err != nil {
 		s.log.Printf("admin: list tokens: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -215,13 +248,27 @@ func (s *Server) handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "id must be a uuid", http.StatusBadRequest)
 		return
 	}
-	if err := s.tokens.RevokeToken(r.Context(), id.String(), s.now().UTC()); err != nil {
+	changed, err := s.tokens.RevokeToken(r.Context(), id.String(), s.now().UTC())
+	if err != nil {
 		s.log.Printf("admin: revoke token: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	s.log.Printf("admin: revoked token id=%s", id)
+	if changed {
+		s.log.Printf("admin: revoked token id=%s", id)
+	} else {
+		s.log.Printf("admin: revoke no-op id=%s (unknown or already revoked)", id)
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ceilSecond rounds t up to a whole second, so the RFC3339 expires_at a client
+// sees is never earlier than the stored expiry and a token lives at least its ttl.
+func ceilSecond(t time.Time) time.Time {
+	if f := t.Truncate(time.Second); !f.Equal(t) {
+		return f.Add(time.Second)
+	}
+	return t
 }
 
 func formatOptionalTime(t *time.Time) any {

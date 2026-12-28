@@ -612,7 +612,7 @@ and the Puppet server's `auth.conf` must allow it `PUT /puppet-ca/v1/clean`
 | `PDBMUX_ADMIN_TOKEN` | `admin_token`; enables the admin API |
 | `PDBMUX_TOKEN_PEPPER` | `token_pepper`; required with `database_url` |
 | `PDBMUX_PROTECTED_CERTNAMES` | `protected_certnames`, as `glob,glob` |
-| `PDBMUX_MAX_TOKEN_TTL` | `max_token_ttl` (Go duration, default `24h`) |
+| `PDBMUX_MAX_TOKEN_TTL` | `max_token_ttl` (Go duration, default `24h`, minimum `1s`; an unparsable value fails startup) |
 | `PDBMUX_BACKEND_<NAME>_TLS_CERT_FILE` | that backend's `tls_cert_file` |
 | `PDBMUX_BACKEND_<NAME>_TLS_KEY_FILE` | that backend's `tls_key_file` |
 | `PDBMUX_BACKEND_<NAME>_TLS_CA_FILE` | that backend's `tls_ca_file` |
@@ -634,18 +634,18 @@ answers 503.
 | Key | Env var | Meaning |
 |---|---|---|
 | `database_url` | `PDBMUX_DATABASE_URL` | Postgres DSN for the token store; schema migrations run at startup |
-| `token_pepper` | `PDBMUX_TOKEN_PEPPER` | HMAC-SHA256 key; only `HMAC(token, pepper)` is stored. Required with `database_url`; at least 32 bytes |
-| `admin_token` | `PDBMUX_ADMIN_TOKEN` | Bearer secret for `/api/admin/*`; unset → the admin API answers 404 for every method. At least 32 bytes |
+| `token_pepper` | `PDBMUX_TOKEN_PEPPER` | HMAC-SHA256 key; only `HMAC(token, pepper)` is stored. Required with `database_url`; at least 32 bytes, no leading or trailing whitespace |
+| `admin_token` | `PDBMUX_ADMIN_TOKEN` | Bearer secret for `/api/admin/*`; unset → the admin API answers 404 for every method. At least 32 bytes, no leading or trailing whitespace |
 | `protected_certnames` | `PDBMUX_PROTECTED_CERTNAMES` | Globs (`path.Match`, lowercased) that no token may ever act on, e.g. `puppet*.example,ca.example` |
-| `max_token_ttl` | `PDBMUX_MAX_TOKEN_TTL` | Longest `ttl_seconds` a mint may request (default `24h`) |
+| `max_token_ttl` | `PDBMUX_MAX_TOKEN_TTL` | Longest `ttl_seconds` a mint may request (default `24h`, at least `1s`). An unparsable env value fails startup rather than falling back |
 
 Admin API, `Authorization: Bearer <admin_token>`:
 
 | Method | Path | Result |
 |---|---|---|
 | `POST` | `/api/admin/tokens` | 201 `{"id":"<uuid>","token":"pdbm_…","expires_at":"<RFC3339>"}` |
-| `GET` | `/api/admin/tokens[?subject=<prefix>]` | 200 `{"tokens":[…]}` (no secrets; default prefix `vault:pdbmux:`) |
-| `DELETE` | `/api/admin/tokens/{id}` | 204, idempotent (marks the token revoked) |
+| `GET` | `/api/admin/tokens[?subject=<prefix>][&active=true]` | 200 `{"tokens":[…]}`, newest first, at most 1000 (no secrets; default prefix `vault:pdbmux:`; `active=true` drops revoked and expired tokens) |
+| `DELETE` | `/api/admin/tokens/{id}` | 204, idempotent (marks the token revoked; the log says `revoked` or `revoke no-op`) |
 
 ```json
 {"subject": "vault:pdbmux:decomm:alice",
@@ -655,23 +655,34 @@ Admin API, `Authorization: Bearer <admin_token>`:
  "label": "decomm", "ttl_seconds": 900}
 ```
 
-Unknown fields are rejected. `subject` must start with `vault:pdbmux:`, be at
+The body must be one JSON object of valid UTF-8 with nothing after it, and
+unknown fields are rejected. `subject` must start with `vault:pdbmux:`, be at
 most 256 bytes and hold no control characters (likewise `label`); `operations`
 must be known; `backends` must be configured backend names;
-`certname_patterns` must be non-empty globs; `ttl_seconds` must be between 1
-and `max_token_ttl`. When `ca-clean` or `clean` is granted every pattern must be
-a literal certname or end in a literal domain of at least two labels after its
-last wildcard (`*.ci.example.com`, `web*.example.com`), and must not match
-`a`, `zz.invalid` or `x.y.z.example`; `*`, `?*`, `*.*`, `[!.]*`, `*.com` and
-the like are refused. The mint response is sent `Cache-Control: no-store`; each
-mint (id, subject, scope, expiry, never the token) and revoke is logged.
+`certname_patterns` must be non-empty globs over `[a-z0-9._*?[]\!^-]`
+(uppercase is lowercased first); `ttl_seconds` must be between 1 and
+`max_token_ttl`. `expires_at` is rounded up to the next whole second, so a
+token always lives at least `ttl_seconds`. When `ca-clean` or `clean` is
+granted every pattern must be a literal certname or end in a literal domain of
+at least two labels after its last wildcard (`*.ci.example.com`,
+`web*.example.com`); `*`, `?*`, `*.*`, `[!.]*`, `*.com` and the like are
+refused. `*.<domain>` with a two-label domain (`*.example.com`) **is accepted by
+design**: pdbmux only refuses patterns that are wide on their face, and how wide
+a scope a caller may request is the Vault role's responsibility. The mint
+response is sent `Cache-Control: no-store`; each mint (id, subject, scope,
+expiry, never the token) and revoke is logged.
 
 Requests under `/pdbmux/v1/` carry `Authorization: Bearer pdbm_…`; a missing,
 malformed, unknown, expired or revoked token is 401, and an operation, backend
-or certname outside the token's scope (or a protected certname) is 403.
+or certname outside the token's scope (or a protected certname) is 403 with the
+same `forbidden` body whatever the reason, so a token cannot be used to
+enumerate protected certnames; the specific reason is logged. The
+`/pdbmux/v1` operations themselves arrive in a follow-up change: until then an
+authenticated request there answers 404.
 Certnames must already be canonical (`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`, no
 `..`); anything else is refused rather than normalised. A token's
-`last_used_at` moves at most once a minute.
+`last_used_at` moves at most once a minute; each replica remembers its own last
+touch per token and skips the write in between.
 `GET /pdbmux/metrics` exposes `pdbmux_auth_total{result}`
 (`ok`, `missing`, `invalid`, `expired`, `revoked`, `error`) and
 `pdbmux_admin_auth_total{result}` (`ok`, `missing`, `invalid`).
@@ -807,6 +818,7 @@ have drained.
 | `PDBMUX_E2E_PUPPETBOARD_IMAGE` | `ghcr.io/voxpupuli/puppetboard:latest` |
 | `PDBMUX_E2E_TUNNEL_IMAGE` | `docker.io/library/alpine:3` |
 | `PDBMUX_E2E_NODE_LOOKUP` | path to a `node-lookup` binary (else `PATH`, else skipped) |
+| `PDBMUX_E2E_TOKENSTORE_DSN` | DSN of an empty Postgres; runs only `TestPGTokenStore` against it, without the PuppetDB harness (CI uses this) |
 
 Every test asserts; the suite records no known gaps.
 

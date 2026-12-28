@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,26 +68,34 @@ func (f *fakeTokenStore) FindTokenByHash(_ context.Context, hash string) (tokenR
 	return tokenRecord{}, errTokenNotFound
 }
 
-func (f *fakeTokenStore) ListTokens(_ context.Context, prefix string) ([]tokenRecord, error) {
+func (f *fakeTokenStore) ListTokens(_ context.Context, prefix string, activeAt time.Time) ([]tokenRecord, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []tokenRecord
 	for _, t := range f.byID {
-		if strings.HasPrefix(t.Subject, prefix) {
-			out = append(out, t)
+		if !strings.HasPrefix(t.Subject, prefix) {
+			continue
 		}
+		if !activeAt.IsZero() && (t.RevokedAt != nil || !t.ExpiresAt.After(activeAt)) {
+			continue
+		}
+		out = append(out, t)
 	}
 	return out, f.err
 }
 
-func (f *fakeTokenStore) RevokeToken(_ context.Context, id string, at time.Time) error {
+func (f *fakeTokenStore) RevokeToken(_ context.Context, id string, at time.Time) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.err != nil {
+		return false, f.err
+	}
 	if t, ok := f.byID[id]; ok && t.RevokedAt == nil {
 		t.RevokedAt = &at
 		f.byID[id] = t
+		return true, nil
 	}
-	return f.err
+	return false, nil
 }
 
 func (f *fakeTokenStore) TouchToken(_ context.Context, id string, _ time.Time) error {
@@ -282,6 +292,14 @@ func TestAdminMintValidation(t *testing.T) {
 		{"long subject", func(b map[string]any) { b["subject"] = subjectPrefix + strings.Repeat("s", maxSubjectLength) }, http.StatusBadRequest},
 		{"subject with control char", func(b map[string]any) { b["subject"] = subjectPrefix + "alice\x00" }, http.StatusBadRequest},
 		{"subject with newline", func(b map[string]any) { b["subject"] = subjectPrefix + "alice\nadmin: revoked" }, http.StatusBadRequest},
+		{"pattern with NUL", func(b map[string]any) { b["certname_patterns"] = []string{"web\x00.example.com"} }, http.StatusBadRequest},
+		{"pattern with space", func(b map[string]any) { b["certname_patterns"] = []string{"web .example.com"} }, http.StatusBadRequest},
+		{"pattern with non-ascii", func(b map[string]any) { b["certname_patterns"] = []string{"wéb.example.com"} }, http.StatusBadRequest},
+		{"pattern with percent", func(b map[string]any) { b["certname_patterns"] = []string{"web%.example.com"} }, http.StatusBadRequest},
+		{"pattern with every allowed metachar", func(b map[string]any) {
+			b["operations"] = []string{"deactivate"}
+			b["certname_patterns"] = []string{"[!^a-c]?\\x*_.example.com"}
+		}, http.StatusCreated},
 		{"unknown field", func(b map[string]any) { b["admin"] = true }, http.StatusBadRequest},
 	}
 	for _, tc := range cases {
@@ -302,6 +320,83 @@ func TestAdminMintValidation(t *testing.T) {
 			t.Fatalf("status %d", rec.Code)
 		}
 	})
+	for name, trailer := range map[string]string{"second object": " {}", "garbage": "x", "array": "[]"} {
+		t.Run("trailing "+name, func(t *testing.T) {
+			srv, store := newAuthServer(t, authConfig())
+			if rec := do(t, srv.Handler(), http.MethodPost, "/api/admin/tokens", testAdminToken, mintBody(t, nil)+trailer); rec.Code != http.StatusBadRequest {
+				t.Fatalf("status %d", rec.Code)
+			}
+			if len(store.byID) != 0 {
+				t.Fatal("rejected mint stored a token")
+			}
+		})
+	}
+	t.Run("trailing whitespace", func(t *testing.T) {
+		srv, _ := newAuthServer(t, authConfig())
+		if rec := do(t, srv.Handler(), http.MethodPost, "/api/admin/tokens", testAdminToken, mintBody(t, nil)+"\n\t "); rec.Code != http.StatusCreated {
+			t.Fatalf("status %d", rec.Code)
+		}
+	})
+	for field, value := range map[string]string{"subject": subjectPrefix + "alice\xff", "label": "decomm\xfe"} {
+		t.Run("invalid utf-8 "+field, func(t *testing.T) {
+			srv, store := newAuthServer(t, authConfig())
+			placeholder := "UTF8PLACEHOLDER"
+			body := strings.Replace(mintBody(t, func(b map[string]any) { b[field] = placeholder }), placeholder, value, 1)
+			if rec := do(t, srv.Handler(), http.MethodPost, "/api/admin/tokens", testAdminToken, body); rec.Code != http.StatusBadRequest {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+			}
+			if len(store.byID) != 0 {
+				t.Fatal("rejected mint stored a token")
+			}
+		})
+	}
+}
+
+func TestCleanText(t *testing.T) {
+	for s, want := range map[string]bool{"vault:pdbmux:alice": true, "café": true, "a\xff": false, "a\nb": false, "a\x00": false} {
+		if got := cleanText(s); got != want {
+			t.Errorf("cleanText(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+func TestMintExpiryNeverShortensTTL(t *testing.T) {
+	srv, store := newAuthServer(t, authConfig())
+	minted := testNow.Add(700 * time.Millisecond)
+	srv.now = func() time.Time { return minted }
+	rec := do(t, srv.Handler(), http.MethodPost, "/api/admin/tokens", testAdminToken, mintBody(t, func(b map[string]any) { b["ttl_seconds"] = 1 }))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	stored := store.byID[resp["id"]]
+	if stored.ExpiresAt.Before(minted.Add(time.Second)) {
+		t.Fatalf("expires_at %s is less than 1s after mint at %s", stored.ExpiresAt, minted)
+	}
+	if want := testNow.Add(2 * time.Second); !stored.ExpiresAt.Equal(want) {
+		t.Fatalf("expires_at = %s, want %s (rounded up)", stored.ExpiresAt, want)
+	}
+	if resp["expires_at"] != stored.ExpiresAt.Format(time.RFC3339) {
+		t.Fatalf("response expires_at %q != stored %s", resp["expires_at"], stored.ExpiresAt)
+	}
+	if !stored.CreatedAt.Equal(testNow) {
+		t.Fatalf("created_at = %s", stored.CreatedAt)
+	}
+}
+
+func TestCeilSecond(t *testing.T) {
+	for in, want := range map[time.Time]time.Time{
+		testNow:                             testNow,
+		testNow.Add(time.Nanosecond):        testNow.Add(time.Second),
+		testNow.Add(999 * time.Millisecond): testNow.Add(time.Second),
+	} {
+		if got := ceilSecond(in); !got.Equal(want) {
+			t.Errorf("ceilSecond(%s) = %s, want %s", in, got, want)
+		}
+	}
 }
 
 func TestAdminMintStoresOnlyHash(t *testing.T) {
@@ -363,20 +458,36 @@ func TestAdminMintStoreError(t *testing.T) {
 }
 
 func TestAdminRevoke(t *testing.T) {
+	var logs strings.Builder
 	srv, store := newAuthServer(t, authConfig())
+	srv.log = log.New(&logs, "", 0)
 	id := uuid.NewString()
 	store.put(tokenRecord{ID: id, Subject: "vault:pdbmux:r", ExpiresAt: testNow.Add(time.Hour)})
-	for i := range 2 {
+	for i, want := range []string{"admin: revoked token id=" + id, "admin: revoke no-op id=" + id} {
+		logs.Reset()
 		if rec := do(t, srv.Handler(), http.MethodDelete, "/api/admin/tokens/"+id, testAdminToken, ""); rec.Code != http.StatusNoContent {
 			t.Fatalf("revoke %d: status %d", i, rec.Code)
+		}
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("revoke %d log = %q, want %q", i, logs.String(), want)
 		}
 	}
 	if store.byID[id].RevokedAt == nil {
 		t.Fatal("token not revoked")
 	}
-	if rec := do(t, srv.Handler(), http.MethodDelete, "/api/admin/tokens/"+uuid.NewString(), testAdminToken, ""); rec.Code != http.StatusNoContent {
+	unknown := uuid.NewString()
+	logs.Reset()
+	if rec := do(t, srv.Handler(), http.MethodDelete, "/api/admin/tokens/"+unknown, testAdminToken, ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("unknown id: status %d", rec.Code)
 	}
+	if !strings.Contains(logs.String(), "revoke no-op id="+unknown) {
+		t.Fatalf("unknown id log = %q", logs.String())
+	}
+	store.err = errors.New("db down")
+	if rec := do(t, srv.Handler(), http.MethodDelete, "/api/admin/tokens/"+id, testAdminToken, ""); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("store error: status %d", rec.Code)
+	}
+	store.err = nil
 	if rec := do(t, srv.Handler(), http.MethodDelete, "/api/admin/tokens/not-a-uuid", testAdminToken, ""); rec.Code != http.StatusBadRequest {
 		t.Fatalf("malformed id: status %d", rec.Code)
 	}
@@ -414,8 +525,8 @@ func TestAuthorize(t *testing.T) {
 		{opDeactivate, "new", "web1.example.evil", errCertnameDenied},
 		{opDeactivate, "new", "", errCertnameUnreadable},
 		{opDeactivate, "new", "web/1.example", errCertnameInvalid},
-		{opDeactivate, "new", "ca.example", errCertnameProtected},
-		{opDeactivate, "new", "puppet01.example", errCertnameProtected},
+		{opDeactivate, "new", "ca.example", errCertnameDenied},
+		{opDeactivate, "new", "puppet01.example", errCertnameDenied},
 	}
 	for _, tc := range cases {
 		t.Run(tc.op+"/"+tc.backend+"/"+tc.certname, func(t *testing.T) {
@@ -484,7 +595,7 @@ func TestCleanSafePattern(t *testing.T) {
 		"*.ex[a]mple.com":    false,
 		"*.example.com*":     false,
 		"*.*.example.com":    true,
-		"*.z.example":        false,
+		"*.z.example":        true,
 		"*.invalid":          false,
 		"*.zz.invalid":       true,
 		"*.example..com":     false,
@@ -709,6 +820,154 @@ func TestAdminListLastUsedFormat(t *testing.T) {
 	}
 	if v, ok := got["fresh"]; !ok || v != nil {
 		t.Fatalf("unused last_used_at = %v (present %v), want null", v, ok)
+	}
+}
+
+func TestAdminListActiveFilterAndLimit(t *testing.T) {
+	srv, store := newAuthServer(t, authConfig())
+	revokedAt := testNow.Add(-time.Minute)
+	store.put(tokenRecord{ID: "live", Subject: "vault:pdbmux:a", CreatedAt: testNow, ExpiresAt: testNow.Add(time.Hour)})
+	store.put(tokenRecord{ID: "expired", Subject: "vault:pdbmux:a", CreatedAt: testNow, ExpiresAt: testNow})
+	store.put(tokenRecord{ID: "revoked", Subject: "vault:pdbmux:a", CreatedAt: testNow, ExpiresAt: testNow.Add(time.Hour), RevokedAt: &revokedAt})
+	ids := func(target string) []string {
+		t.Helper()
+		rec := do(t, srv.Handler(), http.MethodGet, target, testAdminToken, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", target, rec.Code)
+		}
+		var resp struct {
+			Tokens []map[string]any `json:"tokens"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, tok := range resp.Tokens {
+			out = append(out, tok["id"].(string))
+		}
+		slices.Sort(out)
+		return out
+	}
+	all := []string{"expired", "live", "revoked"}
+	for target, want := range map[string][]string{
+		"/api/admin/tokens":              all,
+		"/api/admin/tokens?active=false": all,
+		"/api/admin/tokens?active=true":  {"live"},
+		"/api/admin/tokens?active=1":     {"live"},
+	} {
+		if got := ids(target); !slices.Equal(got, want) {
+			t.Errorf("%s = %v, want %v", target, got, want)
+		}
+	}
+	if rec := do(t, srv.Handler(), http.MethodGet, "/api/admin/tokens?active=maybe", testAdminToken, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad active: status %d", rec.Code)
+	}
+	if maxListTokens != 1000 {
+		t.Fatalf("maxListTokens = %d", maxListTokens)
+	}
+}
+
+func TestDenyForbiddenUniform(t *testing.T) {
+	var logs strings.Builder
+	srv, _ := newAuthServer(t, authConfig())
+	srv.log = log.New(&logs, "", 0)
+	wide := &principal{ID: "tok", Operations: []string{opDeactivate}, Backends: []string{"new"}, CertnamePatterns: []string{"web*.example", "ca.example"}}
+	attempts := []struct{ op, backend, certname string }{
+		{opDeactivate, "new", "ca.example"},
+		{opDeactivate, "new", "puppet01.example"},
+		{opDelete, "new", "web1.example"},
+		{opDeactivate, "old", "web1.example"},
+		{opDeactivate, "new", "WEB1.example"},
+		{opDeactivate, "new", ""},
+	}
+	var bodies []string
+	for _, a := range attempts {
+		_, err := srv.authorize(wide, a.op, a.backend, a.certname)
+		if err == nil {
+			t.Fatalf("%+v allowed", a)
+		}
+		rec := httptest.NewRecorder()
+		srv.denyForbidden(rec, wide, a.op, a.backend, a.certname, err)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%+v: status %d", a, rec.Code)
+		}
+		bodies = append(bodies, rec.Body.String())
+	}
+	for _, b := range bodies {
+		if b != bodies[0] || strings.TrimSpace(b) != forbiddenMessage {
+			t.Fatalf("denial bodies differ: %q", bodies)
+		}
+	}
+	out := logs.String()
+	for _, want := range []string{errCertnameProtected.Error(), errCertnameDenied.Error(), errOperationDenied.Error(), errBackendDenied.Error(), "token tok"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("denial log missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestTouchTokenSkipsRecentlyTouched(t *testing.T) {
+	srv, store := newAuthServer(t, authConfig())
+	clock := testNow
+	srv.now = func() time.Time { return clock }
+	expectTouch := func(want bool) {
+		t.Helper()
+		srv.touchToken("id")
+		srv.waitTouches()
+		select {
+		case <-store.touched:
+			if !want {
+				t.Fatal("touch ran within touchInterval")
+			}
+		default:
+			if want {
+				t.Fatal("touch did not run")
+			}
+		}
+	}
+	expectTouch(true)
+	clock = clock.Add(30 * time.Second)
+	expectTouch(false)
+	if len(srv.touchSlots) != 0 {
+		t.Fatal("skipped touch held a slot")
+	}
+	clock = testNow.Add(touchInterval)
+	expectTouch(true)
+}
+
+func TestTouchTokenFailureRetries(t *testing.T) {
+	srv, _ := newAuthServer(t, authConfig())
+	failing := &failingTouchStore{fakeTokenStore: newFakeTokenStore()}
+	srv.tokens = failing
+	srv.touchToken("id")
+	srv.waitTouches()
+	srv.touchToken("id")
+	srv.waitTouches()
+	if failing.calls.Load() != 2 {
+		t.Fatalf("touch calls = %d, want a retry after failure", failing.calls.Load())
+	}
+}
+
+type failingTouchStore struct {
+	*fakeTokenStore
+	calls atomic.Int32
+}
+
+func (f *failingTouchStore) TouchToken(context.Context, string, time.Time) error {
+	f.calls.Add(1)
+	return errors.New("db down")
+}
+
+func TestTouchTokenTrackingSwept(t *testing.T) {
+	srv, store := newAuthServer(t, authConfig())
+	for i := range maxTrackedTouches {
+		srv.lastTouch[strconv.Itoa(i)] = testNow.Add(-touchInterval)
+	}
+	srv.touchToken("new")
+	srv.waitTouches()
+	<-store.touched
+	if len(srv.lastTouch) != 1 {
+		t.Fatalf("lastTouch holds %d entries, want stale ones swept", len(srv.lastTouch))
 	}
 }
 

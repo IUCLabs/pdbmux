@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -63,6 +64,16 @@ func runSuite(m *testing.M) (code int) {
 	// everything it created itself instead.
 	if os.Getenv("TESTCONTAINERS_RYUK_DISABLED") == "" {
 		_ = os.Setenv("TESTCONTAINERS_RYUK_DISABLED", "true")
+	}
+
+	// A token-store-only run needs none of the PuppetDB harness, so it is
+	// limited to TestPGTokenStore: every other test depends on h.
+	if os.Getenv(envTokenStoreDSN) != "" {
+		flag.Parse()
+		if err := flag.Set("test.run", "^TestPGTokenStore$"); err != nil {
+			panic(err)
+		}
+		return m.Run()
 	}
 
 	ctx := context.Background()

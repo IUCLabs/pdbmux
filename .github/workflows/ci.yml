@@ -33,6 +33,42 @@ jobs:
       # e2e tests sit behind the e2e build tag and need Docker, so they stay out
       test_args: -count=1 ./...
 
+  # go-ci takes no service containers, so the token store's Postgres test runs
+  # here; PDBMUX_E2E_TOKENSTORE_DSN skips the PuppetDB harness. iuclabs-dind
+  # pulls through artifactapi; fork PRs stay off the self-hosted runner.
+  tokenstore:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: iuclabs-dind
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: artifactapi.k8s.syd1.au.unkin.net/dockerhub/library/postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_USER: pdbmux
+          POSTGRES_PASSWORD: pdbmux
+          POSTGRES_DB: pdbmux
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pdbmux -d pdbmux"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: token store e2e
+        run: go test -tags e2e -count=1 -run '^TestPGTokenStore$' -v .
+        env:
+          PDBMUX_E2E_TOKENSTORE_DSN: postgres://pdbmux:pdbmux@localhost:5432/pdbmux?sslmode=disable
+
   image:
     uses: IUCLabs/workflows/.github/workflows/release-go-image.yml@v0.1.1
     # the called job declares packages: write for the push; push: false uses none of it
