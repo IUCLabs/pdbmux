@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var opToken = testToken('n')
@@ -103,8 +104,16 @@ type fakePDB struct {
 
 	mu          sync.Mutex
 	nodes       map[string]string // certname -> report_timestamp
-	deactivated map[string]bool
+	deactivated map[string]string // certname -> deactivated timestamp
 	calls       []upstreamCall
+
+	// dropDeactivate answers the command processed but leaves the node as it
+	// is, as openvoxdb does with a stale deactivation.
+	dropDeactivate bool
+	// lookupStatusAfterCmd, when set, answers node lookups made after a
+	// command with that status.
+	lookupStatusAfterCmd int
+	cmdSeen              bool
 
 	cmdStatus   int
 	cmdBody     string
@@ -114,9 +123,11 @@ type fakePDB struct {
 	caBody      string
 }
 
+const testCmdUUID = "5f0c3a52-8d4e-4b1f-a6c7-9e2d1b3f4a58"
+
 func newFakePDB(t *testing.T, pki *testPKI, nodes map[string]string) *fakePDB {
 	t.Helper()
-	f := &fakePDB{nodes: nodes, deactivated: map[string]bool{}, cmdStatus: 200, cmdBody: `{"uuid":"cmd-uuid-1","processed":true,"timed_out":false}`,
+	f := &fakePDB{nodes: nodes, deactivated: map[string]string{}, cmdStatus: 200, cmdBody: `{"uuid":"` + testCmdUUID + `","processed":true,"timed_out":false}`,
 		adminStatus: 200, caStatus: 200, caBody: "Successfully cleaned all certs."}
 	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
 	if pki != nil {
@@ -147,21 +158,42 @@ func (f *fakePDB) serve(w http.ResponseWriter, r *http.Request) {
 		cn, anyState := parseNodeLookup(r.URL.Query().Get("query"))
 		out := []map[string]any{}
 		f.mu.Lock()
-		if ts, ok := f.nodes[cn]; ok && (anyState || !f.deactivated[cn]) {
-			out = append(out, map[string]any{"certname": cn, "report_timestamp": ts})
+		failStatus := 0
+		if f.cmdSeen {
+			failStatus = f.lookupStatusAfterCmd
+		}
+		if ts, ok := f.nodes[cn]; ok && (anyState || f.deactivated[cn] == "") {
+			var deact any
+			if d := f.deactivated[cn]; d != "" {
+				deact = d
+			}
+			var report any
+			if ts != "" {
+				report = ts
+			}
+			out = append(out, map[string]any{"certname": cn, "report_timestamp": report, "deactivated": deact})
 		}
 		f.mu.Unlock()
+		if failStatus != 0 {
+			http.Error(w, "lookup failed", failStatus)
+			return
+		}
 		w.Header().Set("Content-Type", jsonContentType)
 		_ = json.NewEncoder(w).Encode(out)
 	case r.Method == http.MethodPost && r.URL.Path == pdbCommandPath:
 		if f.cmdLocation != "" {
 			w.Header().Set("Location", f.cmdLocation)
 		}
-		if f.cmdStatus == http.StatusOK {
-			f.mu.Lock()
-			f.deactivated[r.URL.Query().Get("certname")] = true
-			f.mu.Unlock()
+		var payload struct {
+			ProducerTimestamp string `json:"producer_timestamp"`
 		}
+		_ = json.Unmarshal(body, &payload)
+		f.mu.Lock()
+		f.cmdSeen = true
+		if f.cmdStatus == http.StatusOK && !f.dropDeactivate {
+			f.deactivated[r.URL.Query().Get("certname")] = payload.ProducerTimestamp
+		}
+		f.mu.Unlock()
 		w.WriteHeader(f.cmdStatus)
 		_, _ = io.WriteString(w, f.cmdBody)
 	case r.Method == http.MethodPost && r.URL.Path == pdbAdminCommandPath:
@@ -303,7 +335,7 @@ func TestNodeOpDeactivateOverMutualTLS(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	want := opResponse{Operation: opDeactivate, Certname: "web1.example", Backend: "new", Status: opResultOK, UpstreamStatus: 200, Detail: "command processed cmd-uuid-1"}
+	want := opResponse{Operation: opDeactivate, Certname: "web1.example", Backend: "new", Status: opResultOK, UpstreamStatus: 200, Detail: "command processed " + testCmdUUID}
 	if resp.Operation != want.Operation || resp.Certname != want.Certname || resp.Backend != want.Backend ||
 		resp.Status != want.Status || resp.UpstreamStatus != want.UpstreamStatus || resp.Detail != want.Detail {
 		t.Fatalf("response %+v, want %+v", resp, want)
@@ -477,13 +509,13 @@ func TestNodeOpLookupFailure(t *testing.T) {
 		{"holder answers, another backend does not", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opDeactivate),
 			"", "node lookup failed on a backend; pass ?backend="},
 		{"holder answers, clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opClean),
-			"", "node lookup failed on a backend; pass ?backend="},
+			"", "node lookup failed on a backend"},
 		{"holder answers, ca-clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opCAClean),
 			"", "node lookup failed on a backend"},
 		{"explicit backend unreachable", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opDeactivate) + "?backend=old",
 			"old", "node lookup failed on backend"},
 		{"explicit backend unreachable, clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opClean) + "?backend=old",
-			"old", "node lookup failed on backend"},
+			"old", "node lookup failed on a backend"},
 		{"other backend unreachable, explicit ca-clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opCAClean) + "?backend=new",
 			"new", "node lookup failed on a backend"},
 	}
@@ -534,12 +566,12 @@ func TestNodeOpMutationsDoNotFollowRedirects(t *testing.T) {
 
 func TestNodeOpDeactivateNotProcessedInTime(t *testing.T) {
 	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
-	e.new.cmdStatus, e.new.cmdBody = http.StatusServiceUnavailable, `{"uuid":"cmd-uuid-2","processed":false,"timed_out":true}`
+	e.new.cmdStatus, e.new.cmdBody = http.StatusServiceUnavailable, `{"uuid":"0b6f5d1e-7c2a-4e3b-9f10-2a4c6d8e0f12","processed":false,"timed_out":true}`
 	code, resp := e.post(t, nodeOp("web1.example", opClean))
 	if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || len(resp.Steps) != 1 {
 		t.Fatalf("%d %+v", code, resp)
 	}
-	if want := "deactivation queued cmd-uuid-2 but not processed within 8s; it may still apply"; resp.Steps[0].Detail != want {
+	if want := "deactivation queued 0b6f5d1e-7c2a-4e3b-9f10-2a4c6d8e0f12 but not processed within 8s; it may still apply"; resp.Steps[0].Detail != want {
 		t.Fatalf("detail %q, want %q", resp.Steps[0].Detail, want)
 	}
 	if len(e.new.mutations()) != 1 {
@@ -549,7 +581,7 @@ func TestNodeOpDeactivateNotProcessedInTime(t *testing.T) {
 
 func TestNodeOpDeleteDeactivatedNode(t *testing.T) {
 	e := newOpsEnv(t, nil, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil)
-	e.old.deactivated["web1.example"] = true
+	e.old.deactivated["web1.example"] = "2026-01-02T00:00:00.000Z"
 	code, resp := e.post(t, nodeOp("web1.example", opDelete))
 	if code != http.StatusOK || resp.Status != opResultOK || resp.Backend != "old" {
 		t.Fatalf("%d %+v", code, resp)
@@ -609,9 +641,9 @@ func TestNodeOpAuthorization(t *testing.T) {
 
 // A node held only on a backend the token is not granted answers exactly as a
 // node held nowhere, and the ungranted backend is never asked.
-// ca-clean is the exception, see TestNodeOpCACleanOwnerScope.
+// ca-clean and clean are the exceptions, see TestNodeOpScopedOwner.
 func TestNodeOpUngrantedHolderLooksUnknown(t *testing.T) {
-	for _, op := range []string{opDeactivate, opDelete, opClean} {
+	for _, op := range []string{opDeactivate, opDelete} {
 		t.Run(op, func(t *testing.T) {
 			e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
 			e.grant(allOps(), []string{"old"}, []string{"*.example"})
@@ -852,7 +884,7 @@ func TestNodeOpDeactivateReplyMustConfirm(t *testing.T) {
 		{"processed with error", http.StatusServiceUnavailable, func(e *opsEnv) string {
 			return `{"uuid":"u3","processed":true,"timed_out":false,"error":"java.sql.SQLException: connect ` + e.new.srv.URL +
 				` refused","stack_trace":` + trace(2000) + `}`
-		}, "command failed: java.sql.SQLException: connect " + redactedBackend + " refused"},
+		}, "command failed on backend"},
 		{"reply beyond the read limit", http.StatusServiceUnavailable, func(*opsEnv) string {
 			return `{"uuid":"u4","processed":true,"timed_out":false,"error":"boom","stack_trace":` + trace(20000) + `}`
 		}, "unreadable command reply"},
@@ -880,5 +912,265 @@ func TestNodeOpDeactivateReplyMustConfirm(t *testing.T) {
 				t.Fatalf("mutations %+v", muts)
 			}
 		})
+	}
+}
+
+// clean deactivates then revokes the certificate, so it is held to the same
+// all-backends owner check as ca-clean: a token granted only old must not
+// revoke, through a stale copy on old, the live certificate of a node new owns.
+func TestNodeOpCleanOwnerScope(t *testing.T) {
+	older, newer := "2026-01-01T00:00:00Z", "2026-05-01T00:00:00Z"
+	cases := []struct {
+		name               string
+		newNodes, oldNodes map[string]string
+		granted            []string
+		query              string
+		newDown            bool
+		code               int
+		backend            string
+	}{
+		{"owner ungranted, stale copy on granted backend", map[string]string{"web1.example": newer}, map[string]string{"web1.example": older},
+			[]string{"old"}, "", false, http.StatusForbidden, ""},
+		{"owner ungranted, stale copy on explicit granted backend", map[string]string{"web1.example": newer}, map[string]string{"web1.example": older},
+			[]string{"old"}, "?backend=old", false, http.StatusForbidden, "old"},
+		{"owner ungranted, held nowhere else", map[string]string{"web1.example": older}, nil, []string{"old"}, "", false, http.StatusForbidden, ""},
+		{"owner granted, stale copy on ungranted backend", map[string]string{"web1.example": older}, map[string]string{"web1.example": newer},
+			[]string{"old"}, "", false, http.StatusOK, "old"},
+		{"owner granted, explicit holder", map[string]string{"web1.example": older}, map[string]string{"web1.example": newer},
+			[]string{"new", "old"}, "?backend=new", false, http.StatusOK, "new"},
+		{"owner granted, explicit backend without the node", map[string]string{"web1.example": older}, nil,
+			[]string{"new", "old"}, "?backend=old", false, http.StatusNotFound, "old"},
+		{"held nowhere", nil, nil, []string{"old"}, "", false, http.StatusNotFound, ""},
+		{"held nowhere, explicit backend", nil, nil, []string{"old"}, "?backend=old", false, http.StatusNotFound, "old"},
+		{"ungranted backend unreachable", nil, map[string]string{"web1.example": newer}, []string{"old"}, "?backend=old", true,
+			http.StatusBadGateway, "old"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newOpsEnv(t, tc.newNodes, tc.oldNodes, func(c *Config) {
+				c.Backends[1].PuppetCAURL = c.Backends[0].PuppetCAURL
+				if tc.newDown {
+					c.Backends[0].URL = "http://127.0.0.1:1"
+				}
+			})
+			e.grant([]string{opClean}, tc.granted, []string{"*.example"})
+			code, resp := e.post(t, nodeOp("web1.example", opClean)+tc.query)
+			if code != tc.code || resp.Backend != tc.backend {
+				t.Fatalf("%d %+v, want %d backend %q", code, resp, tc.code, tc.backend)
+			}
+			pdb := map[string]*fakePDB{"new": e.new, "old": e.old}
+			var deacts, cleans int
+			for _, f := range pdb {
+				for _, m := range f.mutations() {
+					switch m.path {
+					case pdbCommandPath:
+						deacts++
+					case caCleanPath:
+						cleans++
+					}
+				}
+			}
+			if code != http.StatusOK {
+				if deacts+cleans != 0 {
+					t.Fatalf("refused request mutated: deactivations %d, cleans %d", deacts, cleans)
+				}
+			} else {
+				if deacts != 1 || cleans != 1 {
+					t.Fatalf("deactivations %d, cleans %d, want 1/1", deacts, cleans)
+				}
+				if muts := pdb[tc.backend].mutations(); len(muts) == 0 || muts[0].path != pdbCommandPath {
+					t.Fatalf("deactivation not sent to %s: %+v", tc.backend, muts)
+				}
+			}
+			if code == http.StatusForbidden {
+				if resp.Detail != "forbidden" || !strings.Contains(e.logs.String(), fmt.Sprintf("reason=%q", errOwnerDenied.Error())) {
+					t.Fatalf("detail %q\n%s", resp.Detail, e.logs.String())
+				}
+			}
+		})
+	}
+}
+
+// When the owner is uncertain — a holder without a report timestamp, or a tie
+// for the newest — ca-clean and clean require every holder to be granted.
+func TestNodeOpUncertainOwnerNeedsEveryHolder(t *testing.T) {
+	older, newer := "2026-01-01T00:00:00Z", "2026-05-01T00:00:00Z"
+	cases := []struct {
+		name               string
+		newNodes, oldNodes map[string]string
+		granted            []string
+		code               int
+	}{
+		{"tie, only first granted", map[string]string{"web1.example": newer}, map[string]string{"web1.example": newer}, []string{"new"}, http.StatusForbidden},
+		{"tie, only second granted", map[string]string{"web1.example": newer}, map[string]string{"web1.example": newer}, []string{"old"}, http.StatusForbidden},
+		{"tie, both granted", map[string]string{"web1.example": newer}, map[string]string{"web1.example": newer}, []string{"new", "old"}, http.StatusOK},
+		{"null timestamp, dated holder granted", map[string]string{"web1.example": ""}, map[string]string{"web1.example": older}, []string{"old"}, http.StatusForbidden},
+		{"null timestamp holder granted alone", map[string]string{"web1.example": ""}, map[string]string{"web1.example": older}, []string{"new"}, http.StatusForbidden},
+		{"null timestamp, both granted", map[string]string{"web1.example": ""}, map[string]string{"web1.example": older}, []string{"new", "old"}, http.StatusOK},
+		{"single holder without timestamp", nil, map[string]string{"web1.example": ""}, []string{"old"}, http.StatusOK},
+	}
+	for _, op := range []string{opCAClean, opClean} {
+		for _, tc := range cases {
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				e := newOpsEnv(t, tc.newNodes, tc.oldNodes, func(c *Config) { c.Backends[1].PuppetCAURL = c.Backends[0].PuppetCAURL })
+				e.grant([]string{op}, tc.granted, []string{"*.example"})
+				code, resp := e.post(t, nodeOp("web1.example", op))
+				if code != tc.code {
+					t.Fatalf("%d %+v, want %d", code, resp, tc.code)
+				}
+				if n := len(e.new.mutations()) + len(e.old.mutations()); code != http.StatusOK && n != 0 {
+					t.Fatalf("refused request mutated %d times", n)
+				}
+			})
+		}
+	}
+}
+
+func TestOwnerOf(t *testing.T) {
+	res := func(name, ts string) backendResult {
+		return backendResult{name: name, records: []record{{Certname: "web1.example", ReportTimestamp: ts}}}
+	}
+	cases := []struct {
+		name     string
+		holders  []backendResult
+		owner    string
+		required []string
+	}{
+		{"single", []backendResult{res("a", "2026-01-01T00:00:00Z")}, "a", []string{"a"}},
+		{"newest wins", []backendResult{res("a", "2026-01-01T00:00:00Z"), res("b", "2026-02-01T00:00:00Z")}, "b", []string{"b"}},
+		{"tie", []backendResult{res("a", "2026-02-01T00:00:00Z"), res("b", "2026-02-01T00:00:00Z")}, "a", []string{"a", "b"}},
+		{"tie below the newest", []backendResult{res("a", "2026-01-01T00:00:00Z"), res("b", "2026-01-01T00:00:00Z"), res("c", "2026-03-01T00:00:00Z")},
+			"c", []string{"c"}},
+		{"tie broken by a newer later holder", []backendResult{res("a", "2026-01-01T00:00:00Z"), res("b", "2026-01-01T00:00:00Z"), res("c", "2026-03-01T00:00:00Z"), res("d", "2026-02-01T00:00:00Z")},
+			"c", []string{"c"}},
+		{"missing timestamp", []backendResult{res("a", ""), res("b", "2026-01-01T00:00:00Z")}, "b", []string{"a", "b"}},
+		{"unparsable timestamp", []backendResult{res("a", "2026-01-01T00:00:00Z"), res("b", "yesterday")}, "a", []string{"a", "b"}},
+		{"none dated", []backendResult{res("a", ""), res("b", "")}, "a", []string{"a", "b"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, required := ownerOf(tc.holders, "web1.example")
+			if owner != tc.owner || strings.Join(required, ",") != strings.Join(tc.required, ",") {
+				t.Fatalf("owner %q required %v, want %q %v", owner, required, tc.owner, tc.required)
+			}
+		})
+	}
+}
+
+// openvoxdb answers a deactivation it drops as stale processed all the same,
+// so the node is looked up again before the deactivation counts.
+func TestNodeOpDeactivationMustApply(t *testing.T) {
+	cases := []struct {
+		name         string
+		drop         bool
+		priorDeact   string
+		lookupStatus int
+		ok           bool
+		stepDetail   string
+		cleanDetail  string
+	}{
+		{"applied", false, "", 0, true, "command processed " + testCmdUUID, "deactivated and certificate cleaned"},
+		{"dropped, node active", true, "", 0, false, "command processed " + testCmdUUID + " but deactivation not applied",
+			"deactivation not applied; certificate not cleaned"},
+		{"dropped, older deactivation stands", true, "2026-05-31T12:00:00.000Z", 0, false,
+			"command processed " + testCmdUUID + " but deactivation not applied", "deactivation not applied; certificate not cleaned"},
+		{"dropped, newer deactivation stands", true, "2026-06-01T13:00:00.000Z", 0, true, "command processed " + testCmdUUID,
+			"deactivated and certificate cleaned"},
+		{"verification lookup fails", false, "", http.StatusInternalServerError, false, "deactivation could not be verified",
+			"deactivate failed; certificate not cleaned"},
+	}
+	for _, tc := range cases {
+		for _, op := range []string{opDeactivate, opClean} {
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+				e.new.dropDeactivate, e.new.lookupStatusAfterCmd = tc.drop, tc.lookupStatus
+				if tc.priorDeact != "" {
+					e.new.deactivated["web1.example"] = tc.priorDeact
+				}
+				code, resp := e.post(t, nodeOp("web1.example", op))
+				wantCode, wantStatus := http.StatusOK, opResultOK
+				if !tc.ok {
+					wantCode, wantStatus = http.StatusBadGateway, opResultUpstreamError
+				}
+				if code != wantCode || resp.Status != wantStatus {
+					t.Fatalf("%d %+v", code, resp)
+				}
+				step, detail := resp.Detail, ""
+				if op == opClean {
+					step, detail = resp.Steps[0].Detail, resp.Detail
+				}
+				if step != tc.stepDetail || (op == opClean && detail != tc.cleanDetail) {
+					t.Fatalf("detail %q / %q, want %q / %q", step, detail, tc.stepDetail, tc.cleanDetail)
+				}
+				var cleans int
+				for _, m := range e.new.mutations() {
+					if m.path == caCleanPath {
+						cleans++
+					}
+				}
+				if want := map[bool]int{true: 1, false: 0}[op == opClean && tc.ok]; cleans != want {
+					t.Fatalf("certificate cleans %d, want %d", cleans, want)
+				}
+			})
+		}
+	}
+}
+
+func TestNodeOpDeactivateTimestampMilliseconds(t *testing.T) {
+	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+	e.srv.now = func() time.Time { return testNow.Add(123456789 * time.Nanosecond) }
+	code, resp := e.post(t, nodeOp("web1.example", opDeactivate))
+	if code != http.StatusOK {
+		t.Fatalf("%d %+v", code, resp)
+	}
+	var body map[string]string
+	_ = json.Unmarshal(e.new.mutations()[0].body, &body)
+	if body["producer_timestamp"] != "2026-06-01T12:00:00.123Z" {
+		t.Fatalf("producer_timestamp %q", body["producer_timestamp"])
+	}
+}
+
+func TestNodeOpCommandUUIDMustBeUUID(t *testing.T) {
+	cases := []struct {
+		name, body, detail string
+	}{
+		{"processed, uuid", `{"uuid":"` + testCmdUUID + `","processed":true,"timed_out":false}`, "command processed " + testCmdUUID},
+		{"processed, not a uuid", `{"uuid":"see http://10.0.0.5:8080/x","processed":true,"timed_out":false}`, "command processed"},
+		{"timed out, not a uuid", `{"uuid":"<b>x</b>","processed":false,"timed_out":true}`,
+			"deactivation queued but not processed within 8s; it may still apply"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+			e.new.cmdBody = tc.body
+			_, resp := e.post(t, nodeOp("web1.example", opDeactivate))
+			if resp.Detail != tc.detail {
+				t.Fatalf("detail %q, want %q", resp.Detail, tc.detail)
+			}
+		})
+	}
+}
+
+func TestNodeOpCommandErrorGoesToLog(t *testing.T) {
+	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+	e.new.cmdStatus = http.StatusServiceUnavailable
+	e.new.cmdBody = `{"uuid":"u","processed":true,"timed_out":false,"error":"org.postgresql.util.PSQLException: Connection to db1.internal:5432 refused"}`
+	code, resp := e.post(t, nodeOp("web1.example", opDeactivate))
+	if code != http.StatusBadGateway || resp.Detail != "command failed on backend" {
+		t.Fatalf("%d %+v", code, resp)
+	}
+	if !strings.Contains(e.logs.String(), "db1.internal:5432") {
+		t.Fatalf("command error not logged:\n%s", e.logs.String())
+	}
+}
+
+func TestRedactDetailKeepsRunesWhole(t *testing.T) {
+	srv := NewServer(authConfig(), log.New(io.Discard, "", 0))
+	got := srv.redactDetail(strings.Repeat("€", opDetailLimit))
+	if !utf8.ValidString(got) || len(got) > opDetailLimit || len(got) != opDetailLimit/3*3 {
+		t.Fatalf("len %d valid %v", len(got), utf8.ValidString(got))
+	}
+	if short := srv.redactDetail("héllo"); short != "héllo" {
+		t.Fatalf("short text changed: %q", short)
 	}
 }
