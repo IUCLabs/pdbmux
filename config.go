@@ -461,8 +461,9 @@ func validateBackendUpstream(b Backend) error {
 	}
 	if b.PuppetCAURL != "" {
 		u, err := url.Parse(b.PuppetCAURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("backend %q: puppetca_url %q must be an http(s) URL with a host", b.Name, b.PuppetCAURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || (u.Path != "" && u.Path != "/") || u.Opaque != "" || strings.ContainsAny(b.PuppetCAURL, "?#") {
+			return fmt.Errorf("backend %q: puppetca_url must be an http(s) scheme and host[:port] only", b.Name)
 		}
 	}
 	return nil

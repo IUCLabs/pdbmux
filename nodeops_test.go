@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -100,11 +101,14 @@ type upstreamCall struct {
 type fakePDB struct {
 	srv *httptest.Server
 
-	mu    sync.Mutex
-	nodes map[string]string // certname -> report_timestamp
-	calls []upstreamCall
+	mu          sync.Mutex
+	nodes       map[string]string // certname -> report_timestamp
+	deactivated map[string]bool
+	calls       []upstreamCall
 
 	cmdStatus   int
+	cmdBody     string
+	cmdLocation string
 	adminStatus int
 	caStatus    int
 	caBody      string
@@ -112,7 +116,8 @@ type fakePDB struct {
 
 func newFakePDB(t *testing.T, pki *testPKI, nodes map[string]string) *fakePDB {
 	t.Helper()
-	f := &fakePDB{nodes: nodes, cmdStatus: 200, adminStatus: 200, caStatus: 200, caBody: "Successfully cleaned all certs."}
+	f := &fakePDB{nodes: nodes, deactivated: map[string]bool{}, cmdStatus: 200, cmdBody: `{"uuid":"cmd-uuid-1","processed":true,"timed_out":false}`,
+		adminStatus: 200, caStatus: 200, caBody: "Successfully cleaned all certs."}
 	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
 	if pki != nil {
 		f.srv.TLS = &tls.Config{
@@ -139,25 +144,26 @@ func (f *fakePDB) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == nodesPath:
-		var q []any
-		_ = json.Unmarshal([]byte(r.URL.Query().Get("query")), &q)
-		var cn string
-		if len(q) == 3 {
-			if eq, ok := q[1].([]any); ok && len(eq) == 3 {
-				cn, _ = eq[2].(string)
-			}
-		}
+		cn, anyState := parseNodeLookup(r.URL.Query().Get("query"))
 		out := []map[string]any{}
 		f.mu.Lock()
-		if ts, ok := f.nodes[cn]; ok {
+		if ts, ok := f.nodes[cn]; ok && (anyState || !f.deactivated[cn]) {
 			out = append(out, map[string]any{"certname": cn, "report_timestamp": ts})
 		}
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", jsonContentType)
 		_ = json.NewEncoder(w).Encode(out)
 	case r.Method == http.MethodPost && r.URL.Path == pdbCommandPath:
+		if f.cmdLocation != "" {
+			w.Header().Set("Location", f.cmdLocation)
+		}
+		if f.cmdStatus == http.StatusOK {
+			f.mu.Lock()
+			f.deactivated[r.URL.Query().Get("certname")] = true
+			f.mu.Unlock()
+		}
 		w.WriteHeader(f.cmdStatus)
-		_, _ = io.WriteString(w, `{"uuid":"cmd-uuid-1"}`)
+		_, _ = io.WriteString(w, f.cmdBody)
 	case r.Method == http.MethodPost && r.URL.Path == pdbAdminCommandPath:
 		w.WriteHeader(f.adminStatus)
 		_, _ = io.WriteString(w, `{"deleted":"x"}`)
@@ -168,6 +174,32 @@ func (f *fakePDB) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// parseNodeLookup mirrors openvoxdb: /nodes answers only active nodes unless
+// the query carries ["=","node_state","any"].
+func parseNodeLookup(query string) (string, bool) {
+	var q []any
+	_ = json.Unmarshal([]byte(query), &q)
+	var cn string
+	var anyState bool
+	clauses := []any{q}
+	if len(q) > 0 && q[0] == "and" {
+		clauses = q[1:]
+	}
+	for _, c := range clauses {
+		eq, ok := c.([]any)
+		if !ok || len(eq) != 3 || eq[0] != "=" {
+			continue
+		}
+		switch eq[1] {
+		case "certname":
+			cn, _ = eq[2].(string)
+		case "node_state":
+			anyState = eq[2] == "any"
+		}
+	}
+	return cn, anyState
 }
 
 func (f *fakePDB) mutations() []upstreamCall {
@@ -242,6 +274,12 @@ func (e *opsEnv) post(t *testing.T, target string) (int, opResponse) {
 	return rec.Code, resp
 }
 
+func (e *opsEnv) raw(t *testing.T, target string) (int, string) {
+	t.Helper()
+	rec := do(t, e.h, http.MethodPost, target, opToken, "")
+	return rec.Code, rec.Body.String()
+}
+
 func nodeOp(certname, op string) string { return apiV1Prefix + "nodes/" + certname + "/" + op }
 
 func TestNodeOpDeactivateOverMutualTLS(t *testing.T) {
@@ -265,7 +303,7 @@ func TestNodeOpDeactivateOverMutualTLS(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	want := opResponse{Operation: opDeactivate, Certname: "web1.example", Backend: "new", Status: opResultOK, UpstreamStatus: 200, Detail: "command queued cmd-uuid-1"}
+	want := opResponse{Operation: opDeactivate, Certname: "web1.example", Backend: "new", Status: opResultOK, UpstreamStatus: 200, Detail: "command processed cmd-uuid-1"}
 	if resp.Operation != want.Operation || resp.Certname != want.Certname || resp.Backend != want.Backend ||
 		resp.Status != want.Status || resp.UpstreamStatus != want.UpstreamStatus || resp.Detail != want.Detail {
 		t.Fatalf("response %+v, want %+v", resp, want)
@@ -278,7 +316,7 @@ func TestNodeOpDeactivateOverMutualTLS(t *testing.T) {
 	if c.clientCN != "pdbmux.test" {
 		t.Fatalf("client certificate CN %q", c.clientCN)
 	}
-	if c.rawQuery != "command=deactivate%20node&version=3&certname=web1.example" {
+	if c.rawQuery != "command=deactivate%20node&version=3&certname=web1.example&secondsToWaitForCompletion=8" {
 		t.Fatalf("query %q", c.rawQuery)
 	}
 	if c.contentType != "application/json" {
@@ -288,7 +326,7 @@ func TestNodeOpDeactivateOverMutualTLS(t *testing.T) {
 	if err := json.Unmarshal(c.body, &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body) != 2 || body["certname"] != "web1.example" || body["producer_timestamp"] != testNow.Format(time.RFC3339) {
+	if len(body) != 2 || body["certname"] != "web1.example" || body["producer_timestamp"] != testNow.Format(time.RFC3339Nano) {
 		t.Fatalf("body %v", body)
 	}
 }
@@ -429,58 +467,153 @@ func TestNodeOpLookupFindsDeactivatedNodes(t *testing.T) {
 }
 
 func TestNodeOpLookupFailure(t *testing.T) {
-	e := newOpsEnv(t, nil, nil, func(c *Config) { c.Backends[1].URL = "http://127.0.0.1:1" })
-	code, resp := e.post(t, nodeOp("web1.example", opDeactivate))
-	if code != http.StatusBadGateway || resp.Status != opResultUpstreamError {
+	cases := []struct {
+		name     string
+		newNodes map[string]string
+		target   string
+	}{
+		{"nobody holds it", nil, nodeOp("web1.example", opDeactivate)},
+		{"holder answers, another backend does not", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opDeactivate)},
+		{"holder answers, clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opClean)},
+		{"holder answers, ca-clean", map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nodeOp("web1.example", opCAClean)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newOpsEnv(t, tc.newNodes, nil, func(c *Config) { c.Backends[1].URL = "http://127.0.0.1:1" })
+			code, resp := e.post(t, tc.target)
+			if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || resp.Backend != "" {
+				t.Fatalf("%d %+v", code, resp)
+			}
+			if resp.Detail != "node lookup failed on a backend; pass ?backend=" {
+				t.Fatalf("detail %q", resp.Detail)
+			}
+			if len(e.new.mutations()) != 0 {
+				t.Fatal("acted without knowing the owner")
+			}
+		})
+	}
+}
+
+func TestNodeOpTransportErrorDetailIsFixed(t *testing.T) {
+	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, func(c *Config) { c.Backends[0].PuppetCAURL = "http://127.0.0.1:1" })
+	code, resp := e.post(t, nodeOp("web1.example", opCAClean)+"?backend=new")
+	if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || resp.Detail != "backend unreachable" {
 		t.Fatalf("%d %+v", code, resp)
 	}
-	if len(e.new.mutations()) != 0 {
-		t.Fatal("acted without knowing the owner")
+	if !strings.Contains(e.logs.String(), "127.0.0.1:1") {
+		t.Fatalf("transport error not logged:\n%s", e.logs.String())
+	}
+
+	code, resp = e.post(t, nodeOp("web1.example", opClean)+"?backend=new")
+	if code != http.StatusBadGateway || resp.Status != opResultPartial || len(resp.Steps) != 2 || resp.Steps[1].Detail != "backend unreachable" {
+		t.Fatalf("%d %+v", code, resp)
+	}
+}
+
+func TestNodeOpMutationsDoNotFollowRedirects(t *testing.T) {
+	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+	e.new.cmdStatus, e.new.cmdBody, e.new.cmdLocation = http.StatusTemporaryRedirect, "", e.old.srv.URL+pdbCommandPath
+	code, resp := e.post(t, nodeOp("web1.example", opDeactivate)+"?backend=new")
+	if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || resp.UpstreamStatus != http.StatusTemporaryRedirect {
+		t.Fatalf("%d %+v", code, resp)
+	}
+	if n, o := len(e.new.mutations()), len(e.old.mutations()); n != 1 || o != 0 {
+		t.Fatalf("mutations new=%d old=%d, want 1/0", n, o)
+	}
+}
+
+func TestNodeOpDeactivateNotProcessedInTime(t *testing.T) {
+	e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+	e.new.cmdStatus, e.new.cmdBody = http.StatusServiceUnavailable, `{"uuid":"cmd-uuid-2","processed":false,"timed_out":true}`
+	code, resp := e.post(t, nodeOp("web1.example", opClean))
+	if code != http.StatusBadGateway || resp.Status != opResultUpstreamError || len(resp.Steps) != 1 {
+		t.Fatalf("%d %+v", code, resp)
+	}
+	if want := "deactivation queued cmd-uuid-2 but not processed within 8s; it may still apply"; resp.Steps[0].Detail != want {
+		t.Fatalf("detail %q, want %q", resp.Steps[0].Detail, want)
+	}
+	if len(e.new.mutations()) != 1 {
+		t.Fatal("cleaned the certificate after an unconfirmed deactivation")
+	}
+}
+
+func TestNodeOpDeleteDeactivatedNode(t *testing.T) {
+	e := newOpsEnv(t, nil, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil)
+	e.old.deactivated["web1.example"] = true
+	code, resp := e.post(t, nodeOp("web1.example", opDelete))
+	if code != http.StatusOK || resp.Status != opResultOK || resp.Backend != "old" {
+		t.Fatalf("%d %+v", code, resp)
+	}
+	if len(e.old.mutations()) != 1 || len(e.new.mutations()) != 0 {
+		t.Fatal("delete did not reach the deactivated node's backend")
 	}
 }
 
 func TestNodeOpAuthorization(t *testing.T) {
 	held := map[string]string{"web1.example": "2026-01-01T00:00:00Z", "puppet1.example": "2026-01-01T00:00:00Z"}
 	cases := []struct {
-		name      string
-		ops       []string
-		backends  []string
-		patterns  []string
-		target    string
-		detail    error
-		noLookups bool
+		name     string
+		ops      []string
+		backends []string
+		patterns []string
+		target   string
+		reason   error
+		backend  string
 	}{
 		{"operation not granted", []string{opDeactivate}, []string{"new", "old"}, []string{"*.example"},
-			nodeOp("web1.example", opDelete), errOperationDenied, true},
+			nodeOp("web1.example", opDelete), errOperationDenied, ""},
 		{"certname not granted", allOps(), []string{"new", "old"}, []string{"db*.example"},
-			nodeOp("web1.example", opDeactivate), errCertnameDenied, true},
+			nodeOp("web1.example", opDeactivate), errCertnameDenied, ""},
 		{"protected certname", allOps(), []string{"new", "old"}, []string{"*.example"},
-			nodeOp("puppet1.example", opDeactivate), errCertnameProtected, true},
+			nodeOp("puppet1.example", opDeactivate), errCertnameProtected, ""},
 		{"explicit backend not granted", allOps(), []string{"old"}, []string{"*.example"},
-			nodeOp("web1.example", opDeactivate) + "?backend=new", errBackendDenied, true},
-		{"owner backend not granted", allOps(), []string{"old"}, []string{"*.example"},
-			nodeOp("web1.example", opDeactivate), errBackendDenied, false},
+			nodeOp("web1.example", opDeactivate) + "?backend=new", errBackendDenied, "new"},
 		{"non-canonical certname", allOps(), []string{"new", "old"}, []string{"*.example"},
-			nodeOp("WEB1.Example", opDeactivate), errCertnameInvalid, true},
+			nodeOp("WEB1.Example", opDeactivate), errCertnameInvalid, ""},
 		{"non-canonical certname explicit backend", allOps(), []string{"new", "old"}, []string{"*.example"},
-			nodeOp("web1.example.", opDeactivate) + "?backend=new", errCertnameInvalid, true},
+			nodeOp("web1.example.", opDeactivate) + "?backend=new", errCertnameInvalid, "new"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newOpsEnv(t, held, nil, nil)
 			e.grant(tc.ops, tc.backends, tc.patterns)
 			code, resp := e.post(t, tc.target)
-			if code != http.StatusForbidden || resp.Status != opResultDenied || resp.Detail != tc.detail.Error() {
+			if code != http.StatusForbidden || resp.Status != opResultDenied || resp.Detail != "forbidden" || resp.Backend != tc.backend {
 				t.Fatalf("%d %+v", code, resp)
+			}
+			if want := fmt.Sprintf("reason=%q", tc.reason.Error()); !strings.Contains(e.logs.String(), want) {
+				t.Fatalf("audit lacks %s:\n%s", want, e.logs.String())
 			}
 			if len(e.new.mutations())+len(e.old.mutations()) != 0 {
 				t.Fatal("a denied request reached a backend")
 			}
-			if tc.noLookups && e.new.lookups()+e.old.lookups() != 0 {
+			if e.new.lookups()+e.old.lookups() != 0 {
 				t.Fatal("a denied request looked the node up")
 			}
 			if c := e.srv.opCounts.get(opDeactivate, resp.Backend, opResultDenied) + e.srv.opCounts.get(opDelete, resp.Backend, opResultDenied); c != 1 {
 				t.Fatalf("denied counter %d", c)
+			}
+		})
+	}
+}
+
+// A node held only on a backend the token is not granted answers exactly as a
+// node held nowhere, and the ungranted backend is never asked.
+func TestNodeOpUngrantedHolderLooksUnknown(t *testing.T) {
+	for _, op := range []string{opDeactivate, opDelete, opClean, opCAClean} {
+		t.Run(op, func(t *testing.T) {
+			e := newOpsEnv(t, map[string]string{"web1.example": "2026-01-01T00:00:00Z"}, nil, nil)
+			e.grant(allOps(), []string{"old"}, []string{"*.example"})
+			heldCode, heldBody := e.raw(t, nodeOp("web1.example", op))
+			unknownCode, unknownBody := e.raw(t, nodeOp("web2.example", op))
+			if heldCode != unknownCode || strings.ReplaceAll(heldBody, "web1", "web2") != unknownBody {
+				t.Fatalf("held elsewhere %d %s; unknown %d %s", heldCode, heldBody, unknownCode, unknownBody)
+			}
+			if heldCode != http.StatusNotFound && heldCode != http.StatusBadRequest {
+				t.Fatalf("status %d", heldCode)
+			}
+			if e.new.lookups() != 0 || len(e.new.mutations()) != 0 {
+				t.Fatal("the ungranted backend was asked")
 			}
 		})
 	}
@@ -572,7 +705,7 @@ func TestNodeOpAuditAndMetrics(t *testing.T) {
 	}
 	for _, want := range []string{
 		`audit: subject="vault:pdbmux:decomm" token_id="tok-1" operation=deactivate certname="web1.example" backend="new" result=ok http_status=200 upstream_status=200`,
-		`audit: subject="vault:pdbmux:decomm" token_id="tok-1" operation=deactivate certname="web1.example" backend="new" result=denied http_status=403 upstream_status=0`,
+		`audit: subject="vault:pdbmux:decomm" token_id="tok-1" operation=deactivate certname="web1.example" backend="new" result=denied http_status=403 upstream_status=0 reason="forbidden: operation not granted"`,
 	} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("audit line %q missing from:\n%s", want, logs)

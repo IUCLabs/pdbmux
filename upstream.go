@@ -12,6 +12,10 @@ import (
 // upstreamBodyLimit caps how much of a backend's error body is kept for replay.
 const upstreamBodyLimit = 8 << 10
 
+// pdbRoutePrefix is where every route sits that a backend guards with its
+// client-certificate allowlist.
+const pdbRoutePrefix = "/pdb/"
+
 // redactedBackend stands in for anything naming a backend in a replayed body.
 const redactedBackend = "<backend>"
 
@@ -42,12 +46,14 @@ func (e *upstreamError) Error() string {
 	return fmt.Sprintf("HTTP %d: %s", e.status, strings.TrimSpace(string(e.body)))
 }
 
-// backendUpstreamError is newUpstreamError for a reply from b. With a client
-// certificate configured, a 401 or 403 is b refusing pdbmux's identity and
-// says nothing about the request.
-func backendUpstreamError(b Backend, status int, contentType string, body []byte) *upstreamError {
+// backendUpstreamError is newUpstreamError for a reply from b to path. With a
+// client certificate configured, a 401 or 403 on a /pdb/ route is b refusing
+// pdbmux's identity and says nothing about the request; elsewhere, such as the
+// /metrics pass-through, a 403 is the backend's own policy for that route.
+func backendUpstreamError(b Backend, path string, status int, contentType string, body []byte) *upstreamError {
 	ue := newUpstreamError(status, contentType, body)
-	ue.backendAuth = b.TLSCertFile != "" && (status == http.StatusUnauthorized || status == http.StatusForbidden)
+	ue.backendAuth = b.TLSCertFile != "" && strings.HasPrefix(path, pdbRoutePrefix) &&
+		(status == http.StatusUnauthorized || status == http.StatusForbidden)
 	return ue
 }
 

@@ -978,7 +978,7 @@ func (s *Server) queryBackend(ctx context.Context, b Backend, path string, param
 		return nil, -1, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, -1, backendUpstreamError(b, resp.StatusCode, resp.Header.Get("Content-Type"), body)
+		return nil, -1, backendUpstreamError(b, path, resp.StatusCode, resp.Header.Get("Content-Type"), body)
 	}
 	total := -1
 	if n, err := strconv.Atoi(resp.Header.Get(recordsHeader)); err == nil && n >= 0 {
@@ -1014,7 +1014,7 @@ func (s *Server) proxyOrdered(w http.ResponseWriter, r *http.Request, backends [
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		ue := backendUpstreamError(b, resp.StatusCode, resp.Header.Get("Content-Type"), body)
+		ue := backendUpstreamError(b, r.URL.Path, resp.StatusCode, resp.Header.Get("Content-Type"), body)
 		if ue.backendAuth {
 			s.log.Printf("warning: backend %q pass-through failed for %s: %v", b.Name, r.URL.Path, ue)
 		}

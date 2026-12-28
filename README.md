@@ -563,7 +563,9 @@ backends:
     puppetca_url: https://puppet.example.com:8140  # needed for ca-clean and clean
 ```
 
-`tls_cert_file` and `tls_key_file` go together. All files are checked at start
+`puppetca_url` is scheme and `host[:port]` only — no path, query, fragment or
+credentials; pdbmux appends `/puppet-ca/v1/clean` itself. `tls_cert_file` and
+`tls_key_file` go together. All files are checked at start
 (a bad file fails `serve`); the client certificate and key are re-read when
 either file's modification time changes, so a rotated certificate is used from
 the next new connection, and a half-written rotation keeps the last good pair.
@@ -680,27 +682,40 @@ All are `POST` (anything else is 405) with an empty body:
 
 | Path | Upstream call |
 |---|---|
-| `/pdbmux/v1/nodes/{certname}/deactivate` | PuppetDB `POST /pdb/cmd/v1?command=deactivate%20node&version=3&certname=<c>`, body `{"certname":"<c>","producer_timestamp":"<now>"}` |
+| `/pdbmux/v1/nodes/{certname}/deactivate` | PuppetDB `POST /pdb/cmd/v1?command=deactivate%20node&version=3&certname=<c>&secondsToWaitForCompletion=<s>`, body `{"certname":"<c>","producer_timestamp":"<now>"}` |
 | `/pdbmux/v1/nodes/{certname}/delete` | PuppetDB `POST /pdb/admin/v1/cmd`, body `{"command":"delete","version":1,"payload":{"certname":"<c>"}}` |
 | `/pdbmux/v1/nodes/{certname}/ca-clean` | Puppet CA `PUT /puppet-ca/v1/clean`, body `{"certnames":["<c>"]}` |
 | `/pdbmux/v1/nodes/{certname}/clean` | `deactivate`, then `ca-clean` |
 
 `clean` is its own scope: the token needs `clean`, not `deactivate` and
-`ca-clean`. Deactivation is queued by PuppetDB, so a 200 means the command was
-accepted.
+`ca-clean`. pdbmux waits for PuppetDB to process the deactivation — up to
+four fifths of `timeout`, so PuppetDB answers before pdbmux gives up — and a
+200 means it was processed. One still queued when the wait ends is
+`upstream_error` ("deactivation queued … but not processed within …; it may
+still apply"), and `clean` then leaves the certificate alone. PuppetDB drops a
+deactivation as stale, still answering success, when it already holds a facts,
+catalog or report record for the node newer than the command's
+`producer_timestamp` (pdbmux's clock), so a node that checks in again stays
+active.
 
 **Backend.** `?backend=<name>` picks one. Otherwise pdbmux asks every backend
-for the certname in any node state (deactivated nodes included) and uses the
-one holding it, the newest report winning when several do. A certname no
-backend holds is 404 for `deactivate`, `delete` and `clean` — pdbmux never sends
-a command that would create the node — and 400 for `ca-clean`, which then needs
-`?backend=`. An explicit backend is also checked for the node before
+the token is granted for the certname in any node state (deactivated nodes
+included) and uses the one holding it, the newest report winning when several
+do. If any of those backends cannot be asked the request fails with 502 and
+nothing is changed, since the missing answer might name the true owner; pass
+`?backend=` to act regardless. A certname no granted backend holds is 404 for
+`deactivate`, `delete` and `clean` — pdbmux never sends a command that would
+create the node — and 400 for `ca-clean`, which then needs `?backend=`. An explicit backend is also checked for the node before
 `deactivate`, `delete` or `clean`. `ca-clean` and `clean` need the backend's
 `puppetca_url` (400 otherwise, before anything is changed).
 
-**Authorization** is against the chosen backend. Operation, certname and
-protected-certname checks run before any lookup, so a token that could not act
-on the certname anywhere learns nothing about where it lives.
+**Authorization** runs before any lookup: operation, certname and
+protected-certname checks, and the backend grant for `?backend=` or, without
+it, at least one granted backend. Only granted backends are ever asked for the
+node, so a node held only on backends outside the token's scope answers exactly
+as an unknown one, and a token learns nothing about where nodes live beyond its
+own backends. Every refusal is the same 403 with `detail` `forbidden`; which
+check failed is in the audit line.
 
 **Response**, always JSON:
 
@@ -709,7 +724,7 @@ on the certname anywhere learns nothing about where it lives.
  "status": "partial", "upstream_status": 500,
  "detail": "deactivated but certificate clean failed",
  "steps": [
-   {"operation": "deactivate", "status": "ok", "upstream_status": 200, "detail": "command queued <uuid>"},
+   {"operation": "deactivate", "status": "ok", "upstream_status": 200, "detail": "command processed <uuid>"},
    {"operation": "ca-clean", "status": "upstream_error", "upstream_status": 500, "detail": "Error while cleaning certs: …"}]}
 ```
 
@@ -717,14 +732,17 @@ on the certname anywhere learns nothing about where it lives.
 |---|---|---|
 | `ok` | 200 | done; for `clean`, a certificate already absent still counts |
 | `not_found` | 404 | node not on the backend, or (`ca-clean`) no such certificate |
-| `denied` | 403 | outside the token's scope; `detail` says which check |
+| `denied` | 403 | outside the token's scope; the audit line says which check |
 | `bad_request` | 400 | unknown `?backend=`, no `puppetca_url`, or backend needed |
-| `upstream_error` | 502 | the backend failed or answered non-2xx; nothing was changed by `clean` |
+| `upstream_error` | 502 | the backend failed or answered non-2xx; the operation may not have been applied, and `clean` did not touch the certificate |
 | `partial` | 502 | `clean` deactivated the node but the CA clean failed |
 
-Upstream text in `detail` has backend addresses redacted. Each request logs one
-line — `audit: subject=… token_id=… operation=… certname=… backend=… result=…
-http_status=… upstream_status=…` — and never the token. `GET /pdbmux/metrics`
+Upstream text in `detail` has backend addresses redacted; a backend that could
+not be reached at all is `backend unreachable`, the transport error going to the
+log only. Commands are never sent on to a redirect target: a 3xx is
+`upstream_error`. Each request logs one line — `audit: subject=… token_id=…
+operation=… certname=… backend=… result=… http_status=… upstream_status=…`,
+plus `reason=…` on a refusal — and never the token. `GET /pdbmux/metrics`
 adds `pdbmux_operation_total{operation,backend,result}`.
 
 ## Running

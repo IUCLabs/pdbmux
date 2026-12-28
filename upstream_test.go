@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -681,27 +682,31 @@ func TestBackendUpstreamError_MarksAuthOnlyWithClientCert(t *testing.T) {
 	plain := Backend{Name: "a"}
 	for _, tc := range []struct {
 		b       Backend
+		path    string
 		status  int
 		auth    bool
 		refusal bool
 	}{
-		{mtls, http.StatusUnauthorized, true, false},
-		{mtls, http.StatusForbidden, true, false},
-		{mtls, http.StatusBadRequest, false, true},
-		{mtls, http.StatusNotFound, false, true},
-		{plain, http.StatusUnauthorized, false, true},
-		{plain, http.StatusForbidden, false, true},
+		{mtls, nodesPath, http.StatusUnauthorized, true, false},
+		{mtls, nodesPath, http.StatusForbidden, true, false},
+		{mtls, metaVersionPath, http.StatusForbidden, true, false},
+		{mtls, nodesPath, http.StatusBadRequest, false, true},
+		{mtls, nodesPath, http.StatusNotFound, false, true},
+		{mtls, "/metrics/v2/list", http.StatusForbidden, false, true},
+		{mtls, "/metrics/v2/read/java.lang:type=Memory", http.StatusUnauthorized, false, true},
+		{plain, nodesPath, http.StatusUnauthorized, false, true},
+		{plain, nodesPath, http.StatusForbidden, false, true},
 	} {
-		ue := backendUpstreamError(tc.b, tc.status, "text/plain", []byte("no"))
+		ue := backendUpstreamError(tc.b, tc.path, tc.status, "text/plain", []byte("no"))
 		if ue.backendAuth != tc.auth || clientRefusal(ue) != tc.refusal {
-			t.Errorf("cert=%v status=%d: backendAuth=%v refusal=%v", tc.b.TLSCertFile != "", tc.status, ue.backendAuth, clientRefusal(ue))
+			t.Errorf("cert=%v %s status=%d: backendAuth=%v refusal=%v", tc.b.TLSCertFile != "", tc.path, tc.status, ue.backendAuth, clientRefusal(ue))
 		}
 	}
 }
 
 func TestBackendAuthRepliesAreNotAnswers(t *testing.T) {
 	mtls := Backend{Name: "a", TLSCertFile: "cert.pem", TLSKeyFile: "key.pem"}
-	rejected := backendUpstreamError(mtls, http.StatusForbidden, "text/plain", []byte("cert not allowed"))
+	rejected := backendUpstreamError(mtls, nodesPath, http.StatusForbidden, "text/plain", []byte("cert not allowed"))
 	if got := unanimousUpstreamError([]*upstreamError{rejected, rejected}); got != nil {
 		t.Fatalf("unanimous backend auth failure replayed: %v", got)
 	}
@@ -741,6 +746,23 @@ func TestHandler_BackendRejectingClientCertIsAnOutage(t *testing.T) {
 	rec = doGet(t, srv.Handler(), resourcesPath, "")
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("pass-through status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+	rec = doGet(t, srv.Handler(), metaVersionPath, "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("meta status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Outside /pdb/ a 403 is the backend's own policy for the route, not a refusal
+// of pdbmux's certificate, so it is replayed.
+func TestHandler_MetricsForbiddenWithClientCertIsReplayed(t *testing.T) {
+	a := newFakeBackend(t, `[]`, `[]`)
+	b := newFakeBackend(t, `[]`, `[]`)
+	a.reject, a.rejectBody = http.StatusForbidden, "metrics list disabled"
+	b.reject, b.rejectBody = http.StatusForbidden, "metrics list disabled"
+	srv := NewServer(withClientCert(t, testConfig(a.srv.URL, b.srv.URL, mergeStatic)), log.New(io.Discard, "", 0))
+	if rec := doGet(t, srv.Handler(), "/metrics/v2/list", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want the 403 replayed: %s", rec.Code, rec.Body.String())
 	}
 }
 

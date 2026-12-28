@@ -59,6 +59,12 @@ func TestValidateBackendUpstream(t *testing.T) {
 		{"key does not match", Backend{Name: "a", URL: "https://a", TLSCertFile: pki.certFile, TLSKeyFile: newTestPKI(t).keyFile}, "load client certificate"},
 		{"ca not pem", Backend{Name: "a", URL: "https://a", TLSCAFile: pki.keyFile}, "no PEM certificates"},
 		{"bad puppetca url", Backend{Name: "a", URL: "http://a", PuppetCAURL: "puppet:8140"}, "puppetca_url"},
+		{"puppetca url trailing slash", Backend{Name: "a", URL: "http://a", PuppetCAURL: "https://ca:8140/"}, ""},
+		{"puppetca url with path", Backend{Name: "a", URL: "http://a", PuppetCAURL: "https://ca:8140/puppet-ca"}, "puppetca_url"},
+		{"puppetca url with query", Backend{Name: "a", URL: "http://a", PuppetCAURL: "https://ca:8140?x=1"}, "puppetca_url"},
+		{"puppetca url with empty query", Backend{Name: "a", URL: "http://a", PuppetCAURL: "https://ca:8140?"}, "puppetca_url"},
+		{"puppetca url with fragment", Backend{Name: "a", URL: "http://a", PuppetCAURL: "https://ca:8140#f"}, "puppetca_url"},
+		{"puppetca url with userinfo", Backend{Name: "a", URL: "http://a", PuppetCAURL: "https://u:secret@ca:8140"}, "puppetca_url"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,6 +79,9 @@ func TestValidateBackendUpstream(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err %v, want %q", err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatalf("error echoes credentials: %v", err)
 			}
 		})
 	}
